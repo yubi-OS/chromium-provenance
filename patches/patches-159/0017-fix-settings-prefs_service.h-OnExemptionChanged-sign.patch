@@ -1,0 +1,37 @@
+From a50552900a790e3485e8da3b71befb854592a1ca Mon Sep 17 00:00:00 2001
+From: OMNI-AGENT <foil-copy-overrate@duck.com>
+Date: Tue, 29 Sep 2026 23:58:58 -0700
+Subject: [PATCH 17/42] fix(settings): prefs_service.h OnExemptionChanged
+ signature + router.ts PROVENANCE route (series 0016 fixup)
+
+159 rebase: the AddSettingsPageUIHandler self-recursion that 156's 0016 introduced (and 156's 0017 reverted) is never introduced on 320e043c, so that settings_ui.cc hunk is dropped here.
+---
+ chrome/browser/provenance/provenance_prefs_service.h | 2 +-
+ chrome/browser/resources/settings/router.ts          | 1 +
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/chrome/browser/provenance/provenance_prefs_service.h b/chrome/browser/provenance/provenance_prefs_service.h
+index 0a43d08..2ef9d15 100644
+--- a/chrome/browser/provenance/provenance_prefs_service.h
++++ b/chrome/browser/provenance/provenance_prefs_service.h
+@@ -29,7 +29,7 @@ class ProvenancePrefsService : public KeyedService {
+  private:
+   void SyncFromPrefs();
+   void WriteExemptionsToPrefs();
+-  void OnExemptionChanged(const std::string& origin_key);
++  void OnExemptionChanged(const std::string& origin_key, bool persistent);
+ 
+   raw_ptr<PrefService> prefs_;
+   PrefChangeRegistrar pref_change_registrar_;
+diff --git a/chrome/browser/resources/settings/router.ts b/chrome/browser/resources/settings/router.ts
+index 69edaad..7cb12e6 100644
+--- a/chrome/browser/resources/settings/router.ts
++++ b/chrome/browser/resources/settings/router.ts
+@@ -14,6 +14,7 @@ import {loadTimeData} from './i18n_setup.js';
+  * Specifies all possible routes in settings.
+  */
+ export interface SettingsRoutes {
++  PROVENANCE?: Route;
+   ABOUT: Route;
+   ACCESSIBILITY: Route;
+   ADDRESSES: Route;

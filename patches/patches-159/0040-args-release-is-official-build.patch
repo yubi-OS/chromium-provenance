@@ -1,0 +1,54 @@
+From d7971e1af9cb18f2b390bc44f1d1a097137664a1 Mon Sep 17 00:00:00 2001
+From: yubi-OS <foil-copy-overrate@duck.com>
+Date: Thu, 17 Dec 2026 16:30:00 -0800
+Subject: [PATCH 40/42] args: release is_official_build + chrome_pgo_phase=0
+ for arm64 (restores patches-153/0020)
+
+docs/arm64-release-args.gn was patches-153/0020-args-release-is-official-build and was dropped from patches-156 although README links it. Restored for the 159 series, with chrome_pgo_phase = 0 alongside is_official_build = true to match docs/amd64-cross-args.gn (0038): no PGO profile is provisioned for the custom-toolchain build.
+
+The args match the overlay's docs/arm64-release-args.gn, which arm64-chromium-build.yml renders into out/arm64-release/args.gn: target_cpu = "arm64", use_siso = false, the native llvm-host-install as clang_base_path, and rust_bindgen_root left at its //third_party/rust-toolchain default (tools/rust/build_bindgen.py at 159 installs bindgen and libclang there; the 153-era llvm-host-install path has no bin/bindgen).
+---
+ docs/arm64-release-args.gn | 34 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+ create mode 100644 docs/arm64-release-args.gn
+
+diff --git a/docs/arm64-release-args.gn b/docs/arm64-release-args.gn
+new file mode 100644
+index 0000000..e885c4b
+--- /dev/null
++++ b/docs/arm64-release-args.gn
+@@ -0,0 +1,34 @@
++# Release build args for Antimony arm64 (chromium-provenance series,
++# patches-159 0040, series base 320e043c27115e490236803d38a3bac84239eff5 =
++# Chromium 159.0.8154.112). Restores patches-153/0020, which patches-156
++# dropped. Copy to out/arm64-release/args.gn before running gn gen.
++#
++# CI does not read this copy: arm64-chromium-build.yml renders
++# docs/arm64-release-args.gn from the chromium-provenance overlay repo (same
++# args, with @LLVM_HOST_INSTALL@ substituted). Keep the two in sync.
++#
++# is_official_build=true: optimization, ThinLTO, CFI, stripped installer
++# binaries (~110-120 MB deb instead of the 573 MB unstripped v0.1).
++# chrome_pgo_phase=0: no PGO profile is provisioned for the native-toolchain
++# build (matches docs/amd64-cross-args.gn, patch 0038).
++# clang_use_chrome_plugins=false: the native LLVM build has no Chromium
++# clang plugins.
++# rust_bindgen_root stays at its default (//third_party/rust-toolchain):
++# tools/rust/build_bindgen.py at 159 installs bin/bindgen and lib/libclang.so*
++# there.
++# use_siso=false: ninja drives the build on this runner.
++
++is_debug = false
++is_component_build = false
++is_official_build = true
++chrome_pgo_phase = 0
++symbol_level = 0
++blink_symbol_level = 0
++v8_symbol_level = 0
++treat_warnings_as_errors = false
++target_cpu = "arm64"
++use_siso = false
++# Machine-specific path (the ubuntu HIGH-MEM box; /home/ubuntu/chromium-build
++# is a symlink to /mnt/extended/chromium-build):
++clang_base_path = "/mnt/extended/chromium-build/src/third_party/rust-toolchain-intermediate/llvm-host-install"
++clang_use_chrome_plugins = false

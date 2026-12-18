@@ -1,0 +1,28 @@
+# Release build args for Antimony arm64 (native build on the arm64 HIGH-MEM runner).
+# Base: Chromium 159.0.8154.112 (320e043c27115e490236803d38a3bac84239eff5), patches/patches-159/.
+#
+# arm64-chromium-build.yml copies this file to out/arm64-release/args.gn and replaces
+# @LLVM_HOST_INSTALL@ with the absolute path of the native aarch64 LLVM install
+# (src/third_party/rust-toolchain-intermediate/llvm-host-install). Do not hand-edit
+# out/arm64-release/args.gn: the workflow rewrites it on every run.
+#
+# is_official_build=true: optimization, ThinLTO, CFI, stripped installer binaries.
+# chrome_pgo_phase=0: no PGO profile is provisioned for the native-toolchain build.
+# clang_use_chrome_plugins=false: the native LLVM build does not include Chromium's
+#   in-tree clang plugins (find-bad-constructs, raw-ptr checks).
+# rust_bindgen_root is left at its default (//third_party/rust-toolchain):
+#   tools/rust/build_bindgen.py at 159 installs bin/bindgen and lib/libclang.so* there.
+# use_siso=false: the configure_siso hook never runs on this runner; ninja drives builds.
+
+is_debug = false
+is_component_build = false
+is_official_build = true
+chrome_pgo_phase = 0
+symbol_level = 0
+blink_symbol_level = 0
+v8_symbol_level = 0
+treat_warnings_as_errors = false
+target_cpu = "arm64"
+use_siso = false
+clang_base_path = "@LLVM_HOST_INSTALL@"
+clang_use_chrome_plugins = false

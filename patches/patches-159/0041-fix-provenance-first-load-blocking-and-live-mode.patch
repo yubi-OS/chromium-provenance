@@ -1,0 +1,1121 @@
+From f545872bd9293d028bc6e9d0d4d37b504fd10ca6 Mon Sep 17 00:00:00 2001
+From: yubi-OS <foil-copy-overrate@duck.com>
+Date: Thu, 17 Dec 2026 17:00:00 -0800
+Subject: [PATCH 41/42] fix(provenance): first-visit full block without reload
+ churn + live-mode enforcement (Regression #1)
+
+Content with AI-claim C2PA evidence was only blocked after a manual reload.
+Root causes (audit-153-156-159.md section 3) and fixes:
+
+a) Scanner cancellation churn. ProvenancePageTextImpl::ReportPageImages
+   replaced its ProvenancePageImageScanner on every call, destroying the
+   in-flight SimpleURLLoaders, the DataDecoder process and pending
+   InspectImage replies. The scanner is now a member created once per
+   binding; Scan() skips (page origin, image URL) pairs already fetched or
+   in flight and erases finished loaders. One DataDecoder per scanner
+   (30 s idle window); the inspection pipe is rebound only between
+   inspections and reset on disconnect, so an idle reset never drops a
+   running inspection.
+
+b) The renderer re-reported images every 500 ms. OnBlockedImages retried
+   WalkImages (ReportPageImages + GetBlockedImages) 8x even in full-block
+   mode, where GetBlockedImages is always empty. Images are now reported
+   once per document (initial walk + one 1.5 s late walk that sends only
+   new URLs); GetProvenanceMode is asked once per document and the
+   GetBlockedImages retry runs only in soft_block_images and re-queries
+   only.
+
+c) First-visit enforcement is browser-driven. The 4 s renderer
+   location.reload() timer and the per-process ReloadedOrigins() set are
+   gone. Per-document observer state resets in DidCommitProvisionalLoad.
+   When the scanner records evidence, EnforceBlockOnFrame() (UI thread)
+   evaluates the evidence under the live mode; if it blocks it flushes the
+   tab's back/forward cache (page activations skip throttles) and, when the
+   reporting frame is still the primary main frame on that origin, not an
+   error document and not bypassed, reloads the tab. The reload is blocked
+   at WillStartRequest and shows the interstitial (an error document with
+   no images, so no loop); Proceed adopts the bypass marker and loads.
+
+d) Live mode. ProvenanceGateThrottle evaluated policy_ (switch-derived,
+   always block_on_detect in chrome), so provenance_required chosen at
+   runtime never failed closed. Both WillStartRequest (new: http(s) only,
+   full-block modes, bypass marker adopted first) and WillProcessResponse
+   now evaluate under the live mode. ProvenanceNavigationThrottle gains
+   WillStartRequest: with blocking evidence already recorded it returns
+   CANCEL + interstitial HTML before any network request
+   (NavigationRequest::OnStartChecksComplete passes error_page_content to
+   OnRequestFailedInternal), which also covers prefetch-served loads.
+
+e) On-device AI blocking (0028) was dead code in the renderer:
+   SetAiBlocking is renderer->browser, and the renderer's
+   ProvenancePolicyStore copy was never populated. New mojom method
+   GetAiBlocking() => (enabled, exempt origins); the observer asks at frame
+   creation and on every commit and checks exemptions itself. The renderer
+   no longer includes the browser-side policy store header.
+---
+ .../provenance_navigation_throttle.cc         |  41 +++-
+ .../provenance_navigation_throttle.h          |  13 ++
+ .../browser/provenance_gate_throttle.cc       |  44 +++-
+ .../browser/provenance_gate_throttle.h        |   6 +-
+ .../browser/provenance_page_inspector.cc      |  79 +++++--
+ .../browser/provenance_page_inspector.h       |  27 ++-
+ .../browser/provenance_page_text_service.cc   |  77 ++++++-
+ .../browser/provenance_page_text_service.h    |  42 +++-
+ .../public/mojom/provenance_gate.mojom        |   6 +
+ .../renderer/provenance_page_text_observer.cc | 215 +++++++++++-------
+ .../renderer/provenance_page_text_observer.h  |  47 +++-
+ 11 files changed, 464 insertions(+), 133 deletions(-)
+
+diff --git a/chrome/browser/provenance/provenance_navigation_throttle.cc b/chrome/browser/provenance/provenance_navigation_throttle.cc
+index 94b52ff..16ce51d 100644
+--- a/chrome/browser/provenance/provenance_navigation_throttle.cc
++++ b/chrome/browser/provenance/provenance_navigation_throttle.cc
+@@ -12,6 +12,7 @@
+ #include "components/provenance_gate/browser/provenance_bypass_store.h"
+ #include "components/provenance_gate/browser/provenance_evidence_store.h"
+ #include "components/provenance_gate/browser/provenance_policy_store.h"
++#include "components/provenance_gate/policy.h"
+ #include "content/public/browser/navigation_handle.h"
+ #include "net/base/net_errors.h"
+ #include "url/gurl.h"
+@@ -115,6 +116,31 @@ ProvenanceNavigationThrottle::ProvenanceNavigationThrottle(
+ 
+ ProvenanceNavigationThrottle::~ProvenanceNavigationThrottle() = default;
+ 
++content::NavigationThrottle::ThrottleCheckResult
++ProvenanceNavigationThrottle::WillStartRequest() {
++  content::NavigationHandle* handle = navigation_handle();
++  if (!handle->IsInPrimaryMainFrame()) {
++    return content::NavigationThrottle::PROCEED;
++  }
++  const GURL url = handle->GetURL();
++  if (!url.SchemeIsHTTPOrHTTPS()) {
++    return content::NavigationThrottle::PROCEED;
++  }
++  const provenance_gate::Mode mode =
++      provenance_gate::ProvenancePolicyStore::Get().mode();
++  if (mode != provenance_gate::Mode::kBlockOnDetect &&
++      mode != provenance_gate::Mode::kProvenanceRequired) {
++    return content::NavigationThrottle::PROCEED;
++  }
++  // Proceed (bypass marker) and existing exemptions always load.
++  if (provenance_gate::ProvenanceBypassStore::Get().MaybeAdoptBypassRequest(
++          url) ||
++      provenance_gate::ProvenanceBypassStore::Get().IsBypassed(url)) {
++    return content::NavigationThrottle::PROCEED;
++  }
++  return MaybeInterstitial(url, /*require_block=*/true);
++}
++
+ content::NavigationThrottle::ThrottleCheckResult
+ ProvenanceNavigationThrottle::WillFailRequest() {
+   content::NavigationHandle* handle = navigation_handle();
+@@ -122,12 +148,25 @@ ProvenanceNavigationThrottle::WillFailRequest() {
+       !handle->IsInPrimaryMainFrame()) {
+     return content::NavigationThrottle::PROCEED;
+   }
+-  const GURL url = handle->GetURL();
++  // The gate already decided to block; only the page content is chosen here.
++  return MaybeInterstitial(handle->GetURL(), /*require_block=*/false);
++}
++
++content::NavigationThrottle::ThrottleCheckResult
++ProvenanceNavigationThrottle::MaybeInterstitial(const GURL& url,
++                                                bool require_block) {
+   const std::vector<provenance_gate::Evidence> evidence =
+       provenance_gate::ProvenanceEvidenceStore::Get().GetEvidenceForOrigin(url);
+   if (evidence.empty()) {
+     return content::NavigationThrottle::PROCEED;
+   }
++  if (require_block) {
++    provenance_gate::Policy policy;
++    policy.mode = provenance_gate::ProvenancePolicyStore::Get().mode();
++    if (provenance_gate::Evaluate(policy, evidence).allow) {
++      return content::NavigationThrottle::PROCEED;
++    }
++  }
+   const bool overridable = !ProvenanceRequiredMode();
+   VLOG(1) << "provenance_gate: interstitial url=" << url.spec()
+           << " overridable=" << overridable;
+diff --git a/chrome/browser/provenance/provenance_navigation_throttle.h b/chrome/browser/provenance/provenance_navigation_throttle.h
+index ab3dbfa..c854d6b 100644
+--- a/chrome/browser/provenance/provenance_navigation_throttle.h
++++ b/chrome/browser/provenance/provenance_navigation_throttle.h
+@@ -3,6 +3,7 @@
+ #define CHROME_BROWSER_PROVENANCE_PROVENANCE_NAVIGATION_THROTTLE_H_
+ 
+ #include "content/public/browser/navigation_throttle.h"
++#include "url/gurl.h"
+ 
+ namespace provenance {
+ 
+@@ -25,8 +26,20 @@ class ProvenanceNavigationThrottle : public content::NavigationThrottle {
+       delete;
+ 
+   // content::NavigationThrottle:
++  // Series 0041: WillStartRequest serves the interstitial straight away when
++  // the destination origin already has blocking evidence (the reload that
++  // ProvenancePageTextImpl starts after detection, revisits, prefetch-served
++  // navigations that skip the URL-loader gate), without touching the
++  // network. NavigationRequest::OnStartChecksComplete forwards CANCEL's
++  // error_page_content to OnRequestFailedInternal, like WillFailRequest.
++  ThrottleCheckResult WillStartRequest() override;
+   ThrottleCheckResult WillFailRequest() override;
+   const char* GetNameForLogging() override;
++
++ private:
++  // The interstitial for the primary-main-frame |url| if its recorded
++  // evidence blocks under the live mode, else PROCEED.
++  ThrottleCheckResult MaybeInterstitial(const GURL& url, bool require_block);
+ };
+ 
+ }  // namespace provenance
+diff --git a/components/provenance_gate/browser/provenance_gate_throttle.cc b/components/provenance_gate/browser/provenance_gate_throttle.cc
+index 4356691..7a1e73c 100644
+--- a/components/provenance_gate/browser/provenance_gate_throttle.cc
++++ b/components/provenance_gate/browser/provenance_gate_throttle.cc
+@@ -41,6 +41,17 @@ ProvenanceGateThrottle::~ProvenanceGateThrottle() = default;
+ 
+ void ProvenanceGateThrottle::DetachFromCurrentSequence() {}
+ 
++Decision ProvenanceGateThrottle::EvaluateLive(const GURL& url,
++                                              Mode live_mode) const {
++  // Series 0041: evaluate under the live mode (chrome prefs / settings), not
++  // the switch-derived policy_.mode, so provenance_required set at runtime
++  // really fails closed. Thresholds still come from policy_.
++  Policy live_policy = policy_;
++  live_policy.mode = live_mode;
++  return Evaluate(live_policy,
++                  ProvenanceEvidenceStore::Get().GetEvidenceForOrigin(url));
++}
++
+ void ProvenanceGateThrottle::WillStartRequest(
+     network::ResourceRequest* request,
+     bool* defer) {
+@@ -49,6 +60,31 @@ void ProvenanceGateThrottle::WillStartRequest(
+   if (request->is_outermost_main_frame) {
+     ProvenanceBypassStore::Get().ClearPageExemptions();
+   }
++
++  // Series 0041: when evidence for the destination is already known (the
++  // browser-driven reload after detection, a revisit, an HTTP-cache hit),
++  // block before the request reaches the network. Only full-block modes
++  // decide at request start (soft mode needs the response MIME type), only
++  // http(s) is checked here (WillProcessResponse still sees everything), and
++  // the Proceed bypass marker is adopted first so Proceed always loads.
++  const Mode live_mode = ProvenancePolicyStore::Get().mode();
++  if (live_mode != Mode::kBlockOnDetect &&
++      live_mode != Mode::kProvenanceRequired) {
++    return;
++  }
++  const GURL& url = request->url;
++  if (!url.SchemeIsHTTPOrHTTPS() ||
++      ProvenanceBypassStore::Get().MaybeAdoptBypassRequest(url) ||
++      ProvenanceBypassStore::Get().IsBypassed(url)) {
++    return;
++  }
++  const Decision decision = EvaluateLive(url, live_mode);
++  if (decision.allow) {
++    return;
++  }
++  VLOG(1) << "provenance_gate: url=" << url.spec()
++          << " block=1 at=start reason=" << decision.reason;
++  delegate_->CancelWithError(net::ERR_BLOCKED_BY_CLIENT, decision.reason);
+ }
+ 
+ void ProvenanceGateThrottle::WillProcessResponse(
+@@ -98,12 +134,10 @@ void ProvenanceGateThrottle::WillProcessResponse(
+     return;
+   }
+ 
+-  // kBlockOnDetect / kProvenanceRequired: full-block evaluation.
+-  std::vector<Evidence> evidence =
+-      ProvenanceEvidenceStore::Get().GetEvidenceForOrigin(response_url);
+-  const auto decision = Evaluate(policy_, evidence);
++  // kBlockOnDetect / kProvenanceRequired: full-block evaluation under the
++  // live mode (Series 0041).
++  const Decision decision = EvaluateLive(response_url, live_mode);
+   VLOG(1) << "provenance_gate: url=" << response_url.spec()
+-          << " evidence=" << evidence.size()
+           << " allow=" << decision.allow
+           << " reason=" << decision.reason;
+ 
+diff --git a/components/provenance_gate/browser/provenance_gate_throttle.h b/components/provenance_gate/browser/provenance_gate_throttle.h
+index 59cd8e6..50f7f9a 100644
+--- a/components/provenance_gate/browser/provenance_gate_throttle.h
++++ b/components/provenance_gate/browser/provenance_gate_throttle.h
+@@ -4,9 +4,10 @@
+ 
+ #include "components/provenance_gate/policy.h"
+ #include "third_party/blink/public/common/loader/url_loader_throttle.h"
++#include "url/gurl.h"
+ 
+ namespace network {
+-class ResourceRequest;
++struct ResourceRequest;
+ }  // namespace network
+ 
+ namespace provenance_gate {
+@@ -32,6 +33,9 @@ class ProvenanceGateThrottle : public blink::URLLoaderThrottle {
+       bool* defer) override;
+ 
+  private:
++  // Series 0041: Evaluate() for |url|'s recorded evidence under |live_mode|.
++  Decision EvaluateLive(const GURL& url, Mode live_mode) const;
++
+   Policy policy_;
+ };
+ 
+diff --git a/components/provenance_gate/browser/provenance_page_inspector.cc b/components/provenance_gate/browser/provenance_page_inspector.cc
+index 4f62ea3..480129b 100644
+--- a/components/provenance_gate/browser/provenance_page_inspector.cc
++++ b/components/provenance_gate/browser/provenance_page_inspector.cc
+@@ -4,7 +4,9 @@
+ #include <utility>
+ 
+ #include "base/containers/span.h"
++#include "base/functional/bind.h"
+ #include "base/logging.h"
++#include "base/time/time.h"
+ #include "components/provenance_gate/browser/provenance_evidence_store.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/storage_partition.h"
+@@ -16,37 +18,72 @@
+ namespace provenance_gate {
+ 
+ namespace {
+-// Resource sanity guards (not policy): how many <img> elements to inspect
+-// per page and how many bytes to fetch per image.
++// Resource sanity guards (not policy): how many new <img> elements to
++// inspect per report, how many (origin, image) pairs one scanner tracks, and
++// how many bytes to fetch per image.
+ constexpr size_t kMaxImagesPerScan = 10;
++constexpr size_t kMaxTrackedImages = 512;
+ constexpr int kMaxImageBytes = 5 * 1024 * 1024;
++// Series 0041: the scanner outlives a single report, so give the shared
++// data_decoder utility process more than the 5 s default idle window. The
++// inspection pipe is (re)bound whenever no inspection is in flight, which
++// also restarts this window, so a running inspection is never dropped by
++// the idle reset of the decoder's service pipe.
++constexpr base::TimeDelta kDecoderIdleTimeout = base::Seconds(30);
+ }  // namespace
+ 
+ ProvenancePageImageScanner::ProvenancePageImageScanner(
+-    content::BrowserContext* browser_context)
++    content::BrowserContext* browser_context,
++    EvidenceCallback on_evidence)
+     : browser_context_(browser_context),
+-      decoder_(std::make_unique<data_decoder::DataDecoder>()) {}
++      on_evidence_(std::move(on_evidence)),
++      decoder_(std::make_unique<data_decoder::DataDecoder>(
++          kDecoderIdleTimeout)) {}
+ 
+ ProvenancePageImageScanner::~ProvenancePageImageScanner() = default;
+ 
+-void ProvenancePageImageScanner::Scan(
+-    const GURL& page_url,
+-    const std::vector<std::string>& image_urls) {
+-  if (!inspection_remote_.is_bound()) {
++data_decoder::mojom::ProvenanceInspection*
++ProvenancePageImageScanner::GetInspection() {
++  // Rebind only between inspections: dropping a bound remote would drop its
++  // pending replies. A disconnected remote (decoder process gone) is reset
++  // by OnInspectionDisconnected() and rebound here; DataDecoder::GetService()
++  // relaunches the service when needed.
++  if (!inspection_remote_.is_bound() || pending_inspections_ == 0) {
++    inspection_remote_.reset();
+     decoder_->GetService()->BindProvenanceInspection(
+         inspection_remote_.BindNewPipeAndPassReceiver());
++    inspection_remote_.set_disconnect_handler(
++        base::BindOnce(&ProvenancePageImageScanner::OnInspectionDisconnected,
++                       base::Unretained(this)));
+   }
++  return inspection_remote_.get();
++}
++
++void ProvenancePageImageScanner::OnInspectionDisconnected() {
++  // Pending InspectImage replies on this pipe are gone with it.
++  inspection_remote_.reset();
++  pending_inspections_ = 0;
++}
++
++void ProvenancePageImageScanner::Scan(
++    const GURL& page_url,
++    const std::vector<std::string>& image_urls) {
+   const GURL page_origin = page_url.GetWithEmptyPath();
+-  size_t fetched = 0;
++  const std::string origin_key = url::Origin::Create(page_url).Serialize();
++  size_t started = 0;
+   for (const std::string& image_url_string : image_urls) {
+-    if (fetched >= kMaxImagesPerScan) {
++    if (started >= kMaxImagesPerScan || seen_.size() >= kMaxTrackedImages) {
+       break;
+     }
+     const GURL image_url(image_url_string);
+     if (!image_url.is_valid() || !image_url.SchemeIsHTTPOrHTTPS()) {
+       continue;
+     }
+-    ++fetched;
++    // Series 0041: never restart work already done or in flight.
++    if (!seen_.insert(origin_key + " " + image_url.spec()).second) {
++      continue;
++    }
++    ++started;
+     auto resource_request = std::make_unique<network::ResourceRequest>();
+     resource_request->url = image_url;
+     resource_request->method = "GET";
+@@ -55,23 +92,27 @@ void ProvenancePageImageScanner::Scan(
+         net::DefineNetworkTrafficAnnotation(
+             "provenance_inspection",
+             "Fetches images for C2PA manifest inspection in the provenance gate."));
+-    auto* loader_ptr = loader.get();
+-    pending_loaders_.push_back(std::move(loader));
++    network::SimpleURLLoader* loader_ptr = loader.get();
++    pending_loaders_.emplace(loader_ptr, std::move(loader));
+     loader_ptr->DownloadToString(
+         browser_context_->GetDefaultStoragePartition()
+             ->GetURLLoaderFactoryForBrowserProcess()
+             .get(),
+         base::BindOnce(&ProvenancePageImageScanner::OnImageFetched,
+-                       base::Unretained(this), page_origin, image_url),
++                       base::Unretained(this), loader_ptr, page_origin,
++                       image_url),
+         kMaxImageBytes);
+     VLOG(1) << "provenance_gate: image_scan fetching url=" << image_url.spec();
+   }
+ }
+ 
+ void ProvenancePageImageScanner::OnImageFetched(
++    network::SimpleURLLoader* loader,
+     const GURL& page_origin,
+     const GURL& image_url,
+     std::optional<std::string> body) {
++  // SimpleURLLoader may be destroyed from its own completion callback.
++  pending_loaders_.erase(loader);
+   if (!body || body->empty()) {
+     VLOG(1) << "provenance_gate: image_scan fetch failed or empty url="
+             << image_url.spec();
+@@ -79,7 +120,9 @@ void ProvenancePageImageScanner::OnImageFetched(
+   }
+   VLOG(1) << "provenance_gate: image_scan fetched url=" << image_url.spec()
+           << " bytes=" << body->size();
+-  inspection_remote_->InspectImage(
++  data_decoder::mojom::ProvenanceInspection* inspection = GetInspection();
++  ++pending_inspections_;
++  inspection->InspectImage(
+       mojo_base::BigBuffer(base::as_byte_span(*body)),
+       base::BindOnce(&ProvenancePageImageScanner::OnImageInspected,
+                      base::Unretained(this), page_origin, image_url));
+@@ -89,6 +132,7 @@ void ProvenancePageImageScanner::OnImageInspected(
+     const GURL& page_origin,
+     const GURL& image_url,
+     data_decoder::mojom::ProvenanceImageInspectionPtr result) {
++  --pending_inspections_;
+   VLOG(1) << "provenance_gate: image_scan result url=" << image_url.spec()
+           << " has_manifest=" << result->has_manifest
+           << " ai_claimed=" << result->ai_claimed
+@@ -110,6 +154,11 @@ void ProvenancePageImageScanner::OnImageInspected(
+           << url::Origin::Create(page_origin).Serialize()
+           << " image=" << image_url.spec()
+           << " signal=c2pa_unverified_ai_action";
++  // Series 0041: let the owner enforce the block on the reporting page now,
++  // instead of waiting for a renderer-timed reload.
++  if (on_evidence_) {
++    on_evidence_.Run(page_origin);
++  }
+ }
+ 
+ }  // namespace provenance_gate
+diff --git a/components/provenance_gate/browser/provenance_page_inspector.h b/components/provenance_gate/browser/provenance_page_inspector.h
+index f01bf28..7440ba7 100644
+--- a/components/provenance_gate/browser/provenance_page_inspector.h
++++ b/components/provenance_gate/browser/provenance_page_inspector.h
+@@ -2,11 +2,14 @@
+ #ifndef COMPONENTS_PROVENANCE_GATE_BROWSER_PROVENANCE_PAGE_INSPECTOR_H_
+ #define COMPONENTS_PROVENANCE_GATE_BROWSER_PROVENANCE_PAGE_INSPECTOR_H_
+ 
++#include <map>
+ #include <memory>
+ #include <optional>
++#include <set>
+ #include <string>
+ #include <vector>
+ 
++#include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "net/traffic_annotation/network_traffic_annotation.h"
+@@ -28,10 +31,17 @@ namespace provenance_gate {
+ // stage — the signal is "a manifest claims X", not "X is trusted".
+ // Series 0010: moved from content/shell to components so the full chrome
+ // browser and content_shell share one implementation.
++// Series 0041: one long-lived scanner per page-text binding. Scan() only
++// starts work for (page origin, image URL) pairs it has not seen, so repeat
++// reports never cancel in-flight fetches or inspections, and every scan
++// shares this scanner's single DataDecoder. UI thread only.
+ class ProvenancePageImageScanner {
+  public:
+-  explicit ProvenancePageImageScanner(
+-      content::BrowserContext* browser_context);
++  // Run (UI thread) after AI-claim evidence was recorded for |page_origin|.
++  using EvidenceCallback = base::RepeatingCallback<void(const GURL& page_origin)>;
++
++  ProvenancePageImageScanner(content::BrowserContext* browser_context,
++                             EvidenceCallback on_evidence);
+   ~ProvenancePageImageScanner();
+ 
+   ProvenancePageImageScanner(const ProvenancePageImageScanner&) = delete;
+@@ -41,18 +51,27 @@ class ProvenancePageImageScanner {
+   void Scan(const GURL& page_url, const std::vector<std::string>& image_urls);
+ 
+  private:
+-  void OnImageFetched(const GURL& page_origin,
++  void OnImageFetched(network::SimpleURLLoader* loader,
++                      const GURL& page_origin,
+                       const GURL& image_url,
+                       std::optional<std::string> body);
+   void OnImageInspected(const GURL& page_origin,
+                         const GURL& image_url,
+                         data_decoder::mojom::ProvenanceImageInspectionPtr
+                             result);
++  data_decoder::mojom::ProvenanceInspection* GetInspection();
++  void OnInspectionDisconnected();
+ 
+   raw_ptr<content::BrowserContext> browser_context_;
++  EvidenceCallback on_evidence_;
+   std::unique_ptr<data_decoder::DataDecoder> decoder_;
+   mojo::Remote<data_decoder::mojom::ProvenanceInspection> inspection_remote_;
+-  std::vector<std::unique_ptr<network::SimpleURLLoader>> pending_loaders_;
++  int pending_inspections_ = 0;
++  // "<page origin> <image url>" pairs already fetched or in flight.
++  std::set<std::string> seen_;
++  std::map<network::SimpleURLLoader*,
++           std::unique_ptr<network::SimpleURLLoader>>
++      pending_loaders_;
+ };
+ 
+ }  // namespace provenance_gate
+diff --git a/components/provenance_gate/browser/provenance_page_text_service.cc b/components/provenance_gate/browser/provenance_page_text_service.cc
+index 6d73335..f69bc61 100644
+--- a/components/provenance_gate/browser/provenance_page_text_service.cc
++++ b/components/provenance_gate/browser/provenance_page_text_service.cc
+@@ -1,18 +1,93 @@
+ // Copyright 2026 The yubi-OS Authors. BSD-3-Clause (matches Chromium).
+ #include "components/provenance_gate/browser/provenance_page_text_service.h"
+ 
++#include "base/functional/bind.h"
++#include "content/public/browser/back_forward_cache.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/reload_type.h"
+ #include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
+ #include "mojo/public/cpp/bindings/self_owned_receiver.h"
++#include "url/origin.h"
+ 
+ namespace provenance_gate {
+ 
++ProvenancePageTextImpl::ProvenancePageTextImpl(
++    content::BrowserContext* browser_context,
++    content::GlobalRenderFrameHostId frame_id)
++    : frame_id_(frame_id),
++      // The scanner is owned by this Impl, so Unretained is safe.
++      image_scanner_(browser_context,
++                     base::BindRepeating(&ProvenancePageTextImpl::OnAiEvidence,
++                                         base::Unretained(this))) {}
++
++ProvenancePageTextImpl::~ProvenancePageTextImpl() = default;
++
++void ProvenancePageTextImpl::OnAiEvidence(const GURL& page_origin) {
++  // One enforcement per binding: every further image with an AI claim on
++  // the same page would only restart the same reload.
++  if (block_enforced_) {
++    return;
++  }
++  block_enforced_ = EnforceBlockOnFrame(frame_id_, page_origin);
++}
++
++bool EnforceBlockOnFrame(content::GlobalRenderFrameHostId frame_id,
++                         const GURL& page_origin) {
++  content::RenderFrameHost* rfh = content::RenderFrameHost::FromID(frame_id);
++  if (!rfh) {
++    return false;
++  }
++  const Mode mode = ProvenancePolicyStore::Get().mode();
++  if (mode != Mode::kBlockOnDetect && mode != Mode::kProvenanceRequired) {
++    return false;
++  }
++  if (ProvenanceBypassStore::Get().IsBypassed(page_origin)) {
++    return false;
++  }
++  Policy policy;
++  policy.mode = mode;
++  if (Evaluate(policy,
++               ProvenanceEvidenceStore::Get().GetEvidenceForOrigin(page_origin))
++          .allow) {
++    return false;
++  }
++  content::WebContents* web_contents =
++      content::WebContents::FromRenderFrameHost(rfh);
++  if (!web_contents) {
++    return false;
++  }
++  // Cached documents of this origin would be restored without any
++  // throttle check; drop this tab's cached pages.
++  web_contents->GetController().GetBackForwardCache().Flush();
++  if (!rfh->IsInPrimaryMainFrame() || rfh->IsErrorDocument()) {
++    return false;
++  }
++  const GURL& committed_url = rfh->GetLastCommittedURL();
++  if (!url::Origin::Create(committed_url)
++           .IsSameOriginWith(url::Origin::Create(page_origin)) ||
++      ProvenanceBypassStore::Get().IsBypassed(committed_url)) {
++    return false;
++  }
++  VLOG(1) << "provenance_gate: enforcing block, reloading "
++          << committed_url.spec();
++  // The reload reaches ProvenanceNavigationThrottle::WillStartRequest (and
++  // the URL-loader gate throttle), which now see the evidence and serve the
++  // interstitial. The interstitial is an error document with no images, so
++  // this never loops; Proceed records a bypass and the next load is allowed.
++  web_contents->GetController().Reload(content::ReloadType::NORMAL,
++                                       /*check_for_repost=*/false);
++  return true;
++}
++
+ void BindProvenancePageText(
+     content::RenderFrameHost* render_frame_host,
+     mojo::PendingReceiver<mojom::ProvenancePageText> receiver) {
+   DCHECK(render_frame_host);
+   mojo::MakeSelfOwnedReceiver(
+       std::make_unique<ProvenancePageTextImpl>(
+-          render_frame_host->GetBrowserContext()),
++          render_frame_host->GetBrowserContext(),
++          render_frame_host->GetGlobalId()),
+       std::move(receiver));
+ }
+ 
+diff --git a/components/provenance_gate/browser/provenance_page_text_service.h b/components/provenance_gate/browser/provenance_page_text_service.h
+index 2326526..5cbf67c 100644
+--- a/components/provenance_gate/browser/provenance_page_text_service.h
++++ b/components/provenance_gate/browser/provenance_page_text_service.h
+@@ -17,6 +17,7 @@
+ #include "components/provenance_gate/browser/provenance_policy_store.h"
+ #include "components/provenance_gate/policy.h"
+ #include "components/provenance_gate/public/mojom/provenance_gate.mojom.h"
++#include "content/public/browser/global_routing_id.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "url/gurl.h"
+ 
+@@ -54,10 +55,15 @@ class ProvenancePageTextStore {
+ // Series 0008: receives page text and <img> URLs over mojo, records the
+ // text, and hands the image URLs to the page-image scanner (browser-side
+ // C2PA manifest inspection).
++// Series 0041: one Impl per frame binding. It keeps one long-lived image
++// scanner (repeat reports only add new URLs and never cancel work in
++// flight) and, when the scanner records AI-claim evidence, enforces the
++// block on its own frame right away (EnforceBlockOnFrame, .cc). UI thread.
+ class ProvenancePageTextImpl : public mojom::ProvenancePageText {
+  public:
+-  explicit ProvenancePageTextImpl(content::BrowserContext* browser_context)
+-      : browser_context_(browser_context) {}
++  ProvenancePageTextImpl(content::BrowserContext* browser_context,
++                         content::GlobalRenderFrameHostId frame_id);
++  ~ProvenancePageTextImpl() override;
+ 
+   void ReportPageText(const std::string& frame_url,
+                       const std::string& text) override {
+@@ -71,9 +77,9 @@ class ProvenancePageTextImpl : public mojom::ProvenancePageText {
+     // fetches the bytes, runs the sandboxed C2PA manifest inspection
+     // (Series 0007), and records per-origin Evidence when the manifest
+     // claims AI generation.
+-    image_scanner_ =
+-        std::make_unique<ProvenancePageImageScanner>(browser_context_);
+-    image_scanner_->Scan(GURL(frame_url), image_urls);
++    // Series 0041: the scanner is created once and reused; it skips URLs
++    // already fetched or in flight, so a repeat report never cancels work.
++    image_scanner_.Scan(GURL(frame_url), image_urls);
+   }
+ 
+   // Series 0014: soft-mode query — report which of |image_urls| the gate
+@@ -135,11 +141,33 @@ class ProvenancePageTextImpl : public mojom::ProvenancePageText {
+         ModeToString(ProvenancePolicyStore::Get().mode()));
+   }
+ 
++  // Series 0041: the renderer pulls the on-device AI blocking state (the
++  // browser-side store is synced from prefs; the renderer has no copy).
++  void GetAiBlocking(GetAiBlockingCallback callback) override {
++    std::move(callback).Run(ProvenancePolicyStore::Get().BlockAiModels(),
++                            ProvenancePolicyStore::Get().AiExemptions());
++  }
++
+  private:
+-  raw_ptr<content::BrowserContext> browser_context_;
+-  std::unique_ptr<ProvenancePageImageScanner> image_scanner_;
++  // Series 0041: scanner evidence callback.
++  void OnAiEvidence(const GURL& page_origin);
++
++  const content::GlobalRenderFrameHostId frame_id_;
++  bool block_enforced_ = false;
++  // Declared last: destroyed first, which cancels its pending callbacks
++  // (they are bound to this Impl with base::Unretained).
++  ProvenancePageImageScanner image_scanner_;
+ };
+ 
++// Series 0041: if |page_origin|'s recorded evidence now makes the live mode
++// block it, evicts the frame's tab from the back/forward cache (page
++// activations never run navigation throttles) and, when |frame_id| is the
++// primary main frame still showing that origin, not an error page and not
++// bypassed, reloads it so the throttles block it and the interstitial shows.
++// Returns true when a reload was started. UI thread.
++bool EnforceBlockOnFrame(content::GlobalRenderFrameHostId frame_id,
++                         const GURL& page_origin);
++
+ // Frame-bound binder: exposed via RegisterBrowserInterfaceBindersForFrame
+ // by both content_shell and chrome (Series 0010 chrome integration).
+ void BindProvenancePageText(
+diff --git a/components/provenance_gate/public/mojom/provenance_gate.mojom b/components/provenance_gate/public/mojom/provenance_gate.mojom
+index 555ffb9..06f245a 100644
+--- a/components/provenance_gate/public/mojom/provenance_gate.mojom
++++ b/components/provenance_gate/public/mojom/provenance_gate.mojom
+@@ -40,4 +40,10 @@ interface ProvenancePageText {
+   // The browser calls this when the interface is bound and when the
+   // toggle or exempt list changes in settings.
+   SetAiBlocking(bool enabled, array<string> ai_exempt_origins);
++
++  // Series 0041: renderer -> browser pull of the on-device AI blocking state
++  // (provenance.block_ai_models + its exempt origins). SetAiBlocking above is
++  // renderer -> browser too, so nothing ever delivered the state to the
++  // renderer observer; it now asks at frame creation and on every commit.
++  GetAiBlocking() => (bool enabled, array<string> ai_exempt_origins);
+ };
+diff --git a/components/provenance_gate/renderer/provenance_page_text_observer.cc b/components/provenance_gate/renderer/provenance_page_text_observer.cc
+index 30cca87..328a4cd 100644
+--- a/components/provenance_gate/renderer/provenance_page_text_observer.cc
++++ b/components/provenance_gate/renderer/provenance_page_text_observer.cc
+@@ -1,14 +1,14 @@
+ // Copyright 2026 The yubi-OS Authors. BSD-3-Clause (matches Chromium).
+ #include "components/provenance_gate/renderer/provenance_page_text_observer.h"
+ 
+-#include <set>
+ #include <string>
++#include <tuple>
+ #include <utility>
+ #include <vector>
+ 
++#include "base/functional/bind.h"
+ #include "base/logging.h"
+ #include "base/memory/weak_ptr.h"
+-#include "base/no_destructor.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/time/time.h"
+ #include "content/public/renderer/render_frame.h"
+@@ -19,7 +19,6 @@
+ #include "third_party/blink/public/web/web_element_collection.h"
+ #include "third_party/blink/public/web/web_local_frame.h"
+ #include "third_party/blink/public/web/web_script_source.h"
+-#include "components/provenance_gate/browser/provenance_policy_store.h"
+ #include "url/gurl.h"
+ #include "url/origin.h"
+ 
+@@ -30,13 +29,16 @@ namespace {
+ // (Policy::classifier_min_chars) is applied browser-side.
+ constexpr size_t kMaxReportedChars = 20000;
+ 
+-// Series 0017 fixup: tracks origins that have already had their one-time
+-// reload for full-block-on-first-load. Per-process (not per-frame) so the
+-// reload fires exactly once per origin and never loops.
+-std::set<std::string>& ReloadedOrigins() {
+-  static base::NoDestructor<std::set<std::string>> instance;
+-  return *instance;
+-}
++// Transport guard: <img> URLs collected per walk.
++constexpr size_t kMaxImageUrls = 64;
++
++// Series 0041: one extra walk after DidFinishLoad picks up lazy-loaded and
++// script-inserted images; only URLs not reported yet are sent.
++constexpr base::TimeDelta kLateImageWalkDelay = base::Milliseconds(1500);
++
++// Series 0016 fixup 8 / 0027: soft-mode GetBlockedImages retry budget.
++constexpr int kMaxBlockedRetries = 8;
++constexpr base::TimeDelta kBlockedRetryDelay = base::Milliseconds(500);
+ 
+ // Series 0014: escape a URL for embedding in a JS double-quoted string.
+ std::string JsQuoteEscape(const std::string& in) {
+@@ -54,10 +56,39 @@ std::string JsQuoteEscape(const std::string& in) {
+ 
+ ProvenancePageTextObserver::ProvenancePageTextObserver(
+     content::RenderFrame* render_frame)
+-    : content::RenderFrameObserver(render_frame) {}
++    : content::RenderFrameObserver(render_frame) {
++  // Series 0041: fetch the on-device AI blocking state before the first
++  // document commits, so its script context already sees it.
++  RequestAiBlockingState();
++}
+ 
+ ProvenancePageTextObserver::~ProvenancePageTextObserver() = default;
+ 
++mojom::ProvenancePageText* ProvenancePageTextObserver::GetRemote() {
++  if (!remote_.is_bound()) {
++    render_frame()->GetBrowserInterfaceBroker().GetInterface(
++        remote_.BindNewPipeAndPassReceiver());
++  }
++  return remote_.get();
++}
++
++void ProvenancePageTextObserver::DidCommitProvisionalLoad(
++    ui::PageTransition transition) {
++  // Series 0041: a new document. When the RenderFrame is reused for it,
++  // nothing from the previous document may carry over: without this reset
++  // DidFinishLoad returned early forever (reported_), and stale retries and
++  // polls kept running against the new document.
++  reported_ = false;
++  reported_urls_.clear();
++  page_image_urls_.clear();
++  mode_requested_ = false;
++  soft_mode_ = false;
++  allow_polls_left_ = 0;
++  blocked_retries_ = 0;
++  weak_factory_.InvalidateWeakPtrs();
++  RequestAiBlockingState();
++}
++
+ void ProvenancePageTextObserver::DidFinishLoad() {
+   if (reported_) {
+     return;
+@@ -87,11 +118,7 @@ void ProvenancePageTextObserver::DidFinishLoad() {
+   VLOG(1) << "provenance_gate: renderer page_text url=" << url.spec()
+           << " chars=" << text.size();
+ 
+-  if (!remote_.is_bound()) {
+-    render_frame()->GetBrowserInterfaceBroker().GetInterface(
+-        remote_.BindNewPipeAndPassReceiver());
+-  }
+-  remote_->ReportPageText(url.spec(), text);
++  GetRemote()->ReportPageText(url.spec(), text);
+ 
+   // Series 0008: the <img> walk must NOT run on the DidFinishLoad stack.
+   // DidFinishLoad can fire from inside an image event dispatch (the
+@@ -108,6 +135,12 @@ void ProvenancePageTextObserver::DidFinishLoad() {
+       FROM_HERE,
+       base::BindOnce(&ProvenancePageTextObserver::WalkImages,
+                      weak_factory_.GetWeakPtr()));
++  // Series 0041: one late walk for lazy/JS-inserted images.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(&ProvenancePageTextObserver::WalkImages,
++                     weak_factory_.GetWeakPtr()),
++      kLateImageWalkDelay);
+ }
+ 
+ void ProvenancePageTextObserver::WalkImages() {
+@@ -126,94 +159,89 @@ void ProvenancePageTextObserver::WalkImages() {
+   // (GetElementsByHTMLTagName + FirstItem/NextItem on body). Count-capped
+   // at a transport guard; policy stays browser-side.
+   blink::WebElement body = document.Body();
+-  std::vector<std::string> image_urls;
++  std::vector<std::string> new_urls;
+   if (!body.IsNull()) {
+     blink::WebElementCollection images = body.GetElementsByHTMLTagName("img");
+-    constexpr size_t kMaxImageUrls = 64;
++    size_t seen = 0;
+     for (blink::WebElement element = images.FirstItem();
+-         !element.IsNull() && image_urls.size() < kMaxImageUrls;
++         !element.IsNull() && seen < kMaxImageUrls;
+          element = images.NextItem()) {
+       blink::WebString src = element.GetAttribute("src");
+       if (src.IsNull() || src.IsEmpty()) {
+         continue;
+       }
+       const GURL image_url(document.CompleteURL(src).GetString().Utf8());
+-      if (image_url.is_valid() && image_url.SchemeIsHTTPOrHTTPS()) {
+-        image_urls.push_back(image_url.spec());
++      if (!image_url.is_valid() || !image_url.SchemeIsHTTPOrHTTPS()) {
++        continue;
++      }
++      ++seen;
++      // Series 0041: each URL is reported once per document.
++      if (reported_urls_.insert(image_url.spec()).second) {
++        new_urls.push_back(image_url.spec());
+       }
+     }
+   }
+-  VLOG(1) << "provenance_gate: renderer img_walk found "
+-          << image_urls.size() << " images";
+-  if (!image_urls.empty()) {
+-    if (!remote_.is_bound()) {
+-      render_frame()->GetBrowserInterfaceBroker().GetInterface(
+-          remote_.BindNewPipeAndPassReceiver());
+-    }
+-    remote_->ReportPageImages(url.spec(), image_urls);
+-    // Series 0014: soft mode — ask the browser which of these images the
+-    // gate blocks, and swap those for notices.
+-    remote_->GetBlockedImages(
+-        url.spec(), image_urls,
+-        base::BindOnce(&ProvenancePageTextObserver::OnBlockedImages,
+-                       weak_factory_.GetWeakPtr()));
++  VLOG(1) << "provenance_gate: renderer img_walk found " << new_urls.size()
++          << " new images";
++  if (new_urls.empty()) {
++    return;
+   }
+-  // Series 0017 fixup: the one-time reload is a full-block-only
+-  // mechanism. In soft mode it is a visible extra refresh and its
+-  // main-frame navigation also clears the page-scoped Allow exemption, so
+-  // gate it on the live mode via a browser query. Error pages
+-  // (chrome-error://) have no images so the reload never loops.
+-  const std::string origin_key = url::Origin::Create(url).Serialize();
+-  if (!ReloadedOrigins().contains(origin_key) && !image_urls.empty()) {
+-    if (!remote_.is_bound()) {
+-      render_frame()->GetBrowserInterfaceBroker().GetInterface(
+-          remote_.BindNewPipeAndPassReceiver());
+-    }
+-    remote_->GetProvenanceMode(
++  page_image_urls_.insert(page_image_urls_.end(), new_urls.begin(),
++                          new_urls.end());
++  GetRemote()->ReportPageImages(url.spec(), new_urls);
++
++  // Series 0014/0041: soft-mode notices. Ask for the live mode once per
++  // document; the GetBlockedImages query (and its retry) only ever runs in
++  // soft_block_images. Full-block enforcement is browser-driven (Series
++  // 0041, ProvenancePageTextImpl): no renderer reload.
++  if (!mode_requested_) {
++    mode_requested_ = true;
++    GetRemote()->GetProvenanceMode(
+         url.spec(),
+-        base::BindOnce(
+-            [](base::WeakPtr<ProvenancePageTextObserver> self,
+-               const std::string& origin_key, const std::string& mode) {
+-              if (!self || mode != "block_on_detect" ||
+-                  ReloadedOrigins().contains(origin_key)) {
+-                return;
+-              }
+-              ReloadedOrigins().insert(origin_key);
+-              base::SequencedTaskRunner::GetCurrentDefault()
+-                  ->PostDelayedTask(
+-                      FROM_HERE,
+-                      base::BindOnce(
+-                          [](base::WeakPtr<ProvenancePageTextObserver> self) {
+-                            if (!self) return;
+-                            auto* frame =
+-                                self->render_frame()->GetWebFrame();
+-                            if (frame) {
+-                              frame->ExecuteScript(blink::WebScriptSource(
+-                                  blink::WebString::FromUtf8(
+-                                      "location.reload();")));
+-                            }
+-                          },
+-                          self),
+-                      base::Seconds(4));
+-            },
+-            weak_factory_.GetWeakPtr(), origin_key));
++        base::BindOnce(&ProvenancePageTextObserver::OnProvenanceMode,
++                       weak_factory_.GetWeakPtr()));
++  } else if (soft_mode_) {
++    // New images from the late walk: give the query a fresh retry budget.
++    blocked_retries_ = 0;
++    QueryBlockedImages();
++  }
++}
++
++void ProvenancePageTextObserver::OnProvenanceMode(const std::string& mode) {
++  soft_mode_ = mode == "soft_block_images";
++  if (soft_mode_) {
++    QueryBlockedImages();
+   }
+ }
+ 
++void ProvenancePageTextObserver::QueryBlockedImages() {
++  if (!soft_mode_ || page_image_urls_.empty()) {
++    return;
++  }
++  blink::WebLocalFrame* web_frame = render_frame()->GetWebFrame();
++  if (!web_frame) {
++    return;
++  }
++  const GURL url(web_frame->GetDocument().Url().GetString().Utf8());
++  GetRemote()->GetBlockedImages(
++      url.spec(), page_image_urls_,
++      base::BindOnce(&ProvenancePageTextObserver::OnBlockedImages,
++                     weak_factory_.GetWeakPtr()));
++}
++
+ void ProvenancePageTextObserver::OnBlockedImages(
+     const std::vector<std::string>& blocked_urls) {
+   if (blocked_urls.empty()) {
+     // Series 0016 fixup 8: the image scanner's C2PA inspection runs
+     // asynchronously in the data_decoder utility process. On the first
+     // page load the evidence hasn't been recorded yet, so GetBlockedImages
+-    // returns empty and the notices never appear. Retry WalkImages after
+-    // a delay so the next query picks up the evidence.
+-    constexpr int kMaxBlockedRetries = 8;
+-    constexpr base::TimeDelta kBlockedRetryDelay = base::Milliseconds(500);
++    // returns empty and the notices never appear. Series 0041: retry the
++    // query only; re-reporting the images here used to restart the
++    // browser-side scan every 500 ms and cancel the inspection in flight.
+     if (++blocked_retries_ <= kMaxBlockedRetries) {
+       base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+           FROM_HERE,
+-          base::BindOnce(&ProvenancePageTextObserver::WalkImages,
++          base::BindOnce(&ProvenancePageTextObserver::QueryBlockedImages,
+                          weak_factory_.GetWeakPtr()),
+           kBlockedRetryDelay);
+     }
+@@ -289,6 +317,14 @@ void ProvenancePageTextObserver::OnBlockedImages(
+       base::Seconds(1));
+ }
+ 
++void ProvenancePageTextObserver::RequestAiBlockingState() {
++  // Replace any request still in flight with this newer one.
++  ai_weak_factory_.InvalidateWeakPtrs();
++  GetRemote()->GetAiBlocking(
++      base::BindOnce(&ProvenancePageTextObserver::SetAiBlocking,
++                     ai_weak_factory_.GetWeakPtr()));
++}
++
+ void ProvenancePageTextObserver::SetAiBlocking(
+     bool enabled, const std::vector<std::string>& ai_exempt_origins) {
+   ai_blocking_enabled_ = enabled;
+@@ -324,11 +360,7 @@ void ProvenancePageTextObserver::PollAllowRequests() {
+           if (!image_url.is_valid()) {
+             continue;
+           }
+-          if (!remote_.is_bound()) {
+-            render_frame()->GetBrowserInterfaceBroker().GetInterface(
+-                remote_.BindNewPipeAndPassReceiver());
+-          }
+-          remote_->RequestExemption(image_url.GetWithEmptyPath().spec());
++          GetRemote()->RequestExemption(image_url.GetWithEmptyPath().spec());
+           VLOG(1) << "provenance_gate: allow relayed for "
+                   << image_url.spec();
+         }
+@@ -368,9 +400,15 @@ void ProvenancePageTextObserver::DidCreateScriptContext(
+     return;
+   }
+   const GURL url(document.Url().GetString().Utf8());
+-  if (url.is_valid() &&
+-      ProvenancePolicyStore::Get().IsAiExempted(url)) {
+-    return;
++  // Series 0041: exemptions arrive with the browser's state (GetAiBlocking);
++  // the renderer process never had a populated policy store.
++  if (url.is_valid()) {
++    const std::string origin_key = url::Origin::Create(url).Serialize();
++    for (const std::string& exempt_origin : ai_exempt_origins_) {
++      if (exempt_origin == origin_key) {
++        return;
++      }
++    }
+   }
+   // Delete the built-in AI API constructors from the global object.
+   v8::Isolate* isolate = v8::Isolate::GetCurrent();
+@@ -380,11 +418,12 @@ void ProvenancePageTextObserver::DidCreateScriptContext(
+   for (const char* api : kAiApis) {
+     v8::Local<v8::String> name =
+         v8::String::NewFromUtf8(isolate, api).ToLocalChecked();
+-    global->Delete(context, name);
++    // Maybe<bool> is V8_WARN_UNUSED_RESULT; a failed delete is harmless.
++    std::ignore = global->Delete(context, name);
+     // Also try the prototype chain (DOM interfaces are on Window.prototype).
+     auto proto_val = global->GetPrototype();
+     if (!proto_val.IsEmpty() && proto_val->IsObject()) {
+-      proto_val.As<v8::Object>()->Delete(context, name);
++      std::ignore = proto_val.As<v8::Object>()->Delete(context, name);
+     }
+   }
+   VLOG(1) << "provenance_gate: on-device AI APIs blocked for "
+diff --git a/components/provenance_gate/renderer/provenance_page_text_observer.h b/components/provenance_gate/renderer/provenance_page_text_observer.h
+index 3fb7c63..38c99f2 100644
+--- a/components/provenance_gate/renderer/provenance_page_text_observer.h
++++ b/components/provenance_gate/renderer/provenance_page_text_observer.h
+@@ -2,6 +2,7 @@
+ #ifndef COMPONENTS_PROVENANCE_GATE_RENDERER_PROVENANCE_PAGE_TEXT_OBSERVER_H_
+ #define COMPONENTS_PROVENANCE_GATE_RENDERER_PROVENANCE_PAGE_TEXT_OBSERVER_H_
+ 
++#include <set>
+ #include <string>
+ #include <vector>
+ 
+@@ -22,6 +23,11 @@ namespace provenance_gate {
+ // inspection. The img walk is posted off the DidFinishLoad stack (see .cc
+ // comment) because DidFinishLoad can fire from inside an image event
+ // dispatch, where Blink GC pointers are transiently null.
++// Series 0041: per-document state resets on every cross-document commit;
++// each image URL is reported once (initial walk + one delayed walk for
++// lazy/JS-inserted images); the soft-mode GetBlockedImages retry runs only
++// in soft_block_images and never re-reports images; full-block enforcement
++// on first visit is browser-driven (no renderer reload timer).
+ class ProvenancePageTextObserver : public content::RenderFrameObserver {
+  public:
+   explicit ProvenancePageTextObserver(content::RenderFrame* render_frame);
+@@ -33,18 +39,28 @@ class ProvenancePageTextObserver : public content::RenderFrameObserver {
+ 
+  private:
+   // content::RenderFrameObserver:
++  void DidCommitProvisionalLoad(ui::PageTransition transition) override;
+   void DidFinishLoad() override;
+   void DidCreateScriptContext(v8::Local<v8::Context> context,
+                               int world_id) override;
+   void OnDestruct() override;
+ 
+-  // Series 0008: runs as a posted task after DidFinishLoad unwinds.
++  mojom::ProvenancePageText* GetRemote();
++
++  // Series 0008: runs as a posted task after DidFinishLoad unwinds (and once
++  // more after a delay); reports only image URLs not reported before.
+   void WalkImages();
+ 
++  // Series 0041: soft-mode handling, gated on the browser's live mode.
++  void OnProvenanceMode(const std::string& mode);
++  void QueryBlockedImages();
++
+   // Series 0014: soft mode — swaps gate-blocked images for notices.
+   void OnBlockedImages(const std::vector<std::string>& blocked_urls);
+ 
+-  // Series 0017: browser pushes the on-device AI blocking state.
++  // Series 0017: on-device AI blocking state (Series 0041: pulled from the
++  // browser with GetAiBlocking at frame creation and on every commit).
++  void RequestAiBlockingState();
+   void SetAiBlocking(bool enabled,
+                      const std::vector<std::string>& ai_exempt_origins);
+ 
+@@ -53,23 +69,32 @@ class ProvenancePageTextObserver : public content::RenderFrameObserver {
+   void PollAllowRequests();
+ 
+   mojo::Remote<mojom::ProvenancePageText> remote_;
++
++  // Per-document state (reset in DidCommitProvisionalLoad).
+   bool reported_ = false;
+-  // Series 0017: on-device AI blocking state, pushed via mojo.
+-  bool ai_blocking_enabled_ = false;
+-  std::vector<std::string> ai_exempt_origins_;
++  // Image URLs already sent with ReportPageImages for this document.
++  std::set<std::string> reported_urls_;
++  // The same URLs in walk order, for the soft-mode GetBlockedImages query.
++  std::vector<std::string> page_image_urls_;
++  bool mode_requested_ = false;
++  bool soft_mode_ = false;
+   int allow_polls_left_ = 0;
+   // Series 0016 fixup 8: retries for the GetBlockedImages query. The image
+   // scanner's C2PA inspection is async — on the first page load the
+   // evidence hasn't been recorded yet, so the query returns empty and the
+-  // notices never appear (the omnibox chip works because it polls every
+-  // 500ms). Retry WalkImages up to kMaxBlockedRetries times.
++  // notices never appear. Series 0041: retries re-query only, soft mode only.
+   int blocked_retries_ = 0;
+-  // Series 0017: one-time reload for full-block-on-first-load. The image
+-  // scanner records evidence asynchronously; the throttle's first check
+-  // sees an empty store and allows. A reload gives the throttle evidence
+-  // to make an informed decision.
+ 
++  // Series 0017: on-device AI blocking state. Kept across commits so the
++  // next document's script context sees the latest known state.
++  bool ai_blocking_enabled_ = false;
++  std::vector<std::string> ai_exempt_origins_;
++
++  // Invalidated on every commit: drops posted walks/polls and pending
++  // replies that belong to the previous document.
+   base::WeakPtrFactory<ProvenancePageTextObserver> weak_factory_{this};
++  // AI-state replies are not document-scoped; own factory.
++  base::WeakPtrFactory<ProvenancePageTextObserver> ai_weak_factory_{this};
+ };
+ 
+ }  // namespace provenance_gate

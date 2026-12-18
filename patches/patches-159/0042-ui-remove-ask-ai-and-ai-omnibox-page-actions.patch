@@ -1,0 +1,136 @@
+From b4ce50c763cefce6245d3f2a0ab5fcd57b1cb69d Mon Sep 17 00:00:00 2001
+From: yubi-OS <foil-copy-overrate@duck.com>
+Date: Thu, 17 Dec 2026 17:15:00 -0800
+Subject: [PATCH 42/42] ui: remove the "Ask" (AI) badge and every AI omnibox
+ page action (Regression #2)
+
+The "Ask AI" badge is the Lens homework / EDU action chip
+(kActionLensOverlayHomework: "Ask" + the AI spark icon). Its gate is Lens +
+the optimization-guide EDU allowlist (hence "some pages") and never calls
+AimEligibilityService, so 0015/0020 could not reach it. In Antimony it is
+live because fieldtrial_testing_config.json turns on
+ChromnientEduActionChipV2 / ContextualTasksUpdatedEntryPoints.
+
+- LensOverlayHomeworkPageActionController::ShouldShow() returns false
+  first (no CallToActionLock, no shown-count metric).
+- PageActionControllerImpl refuses Show(), ShowSuggestionChip() and
+  ShowAnchoredMessage() (and so DowngradeAnchoredMessage) for the 7 AI or
+  AI-routed page actions: kActionAiMode, kActionLensOverlayHomework,
+  kActionSidePanelShowLensOverlayResults, kActionAnchoredContextualCue,
+  kActionGlicContextualCueing, kActionIndigo,
+  kActionSidePanelShowContextualTasks. Hide*() is untouched; requests are
+  dropped before the chip selector, so a blocked chip never takes the
+  single chip slot from the provenance chip.
+- OmniboxFieldTrial IsAimOmniboxEntrypointEnabled() returns false for
+  every default search engine (0020 only covered Google DSE).
+
+Dead-code returns use if ((true)) { return false; } so
+-Wunreachable-code-aggressive stays quiet.
+---
+ .../ui/page_action/page_action_controller.cc  | 30 +++++++++++++++++++
+ ...overlay_homework_page_action_controller.cc |  9 ++++++
+ .../omnibox/browser/omnibox_field_trial.cc    |  9 ++++++
+ 3 files changed, 48 insertions(+)
+
+diff --git a/chrome/browser/ui/page_action/page_action_controller.cc b/chrome/browser/ui/page_action/page_action_controller.cc
+index ae3efc0..744aafd 100644
+--- a/chrome/browser/ui/page_action/page_action_controller.cc
++++ b/chrome/browser/ui/page_action/page_action_controller.cc
+@@ -31,6 +31,27 @@
+ 
+ namespace page_actions {
+ 
++namespace {
++
++// Series 0042: yubiOS kill switch - the provenance gate replaces every AI
++// entrypoint. These omnibox page actions / suggestion chips are AI (or
++// AI-routed) surfaces whose visibility is driven by Lens, contextual-cueing,
++// contextual-tasks or Glic gates that never consult AimEligibilityService, so
++// series 0015/0020 (IsEligibleByServer/IsAimEligible -> false) cannot reach
++// them. Refusing Show*/chip/anchored-message requests here is fail-closed for
++// every current and future caller. Hide*() is intentionally left untouched.
++bool IsYubiOsBlockedAiPageAction(actions::ActionId action_id) {
++  return action_id == kActionAiMode ||
++         action_id == kActionLensOverlayHomework ||
++         action_id == kActionSidePanelShowLensOverlayResults ||
++         action_id == kActionAnchoredContextualCue ||
++         action_id == kActionGlicContextualCueing ||
++         action_id == kActionIndigo ||
++         action_id == kActionSidePanelShowContextualTasks;
++}
++
++}  // namespace
++
+ // static
+ PageActionController* PageActionController::From(tabs::TabInterface* tab) {
+   return Get(tab->GetUnownedUserDataHost());
+@@ -165,6 +186,9 @@ void PageActionControllerImpl::Register(
+ }
+ 
+ void PageActionControllerImpl::Show(actions::ActionId action_id) {
++  if (IsYubiOsBlockedAiPageAction(action_id)) {
++    return;
++  }
+   FindPageActionModel(action_id).SetShowRequested(PageActionPassKey(),
+                                                   /*requested=*/true);
+ }
+@@ -181,6 +205,9 @@ void PageActionControllerImpl::ShowSuggestionChip(actions::ActionId action_id) {
+ void PageActionControllerImpl::ShowSuggestionChip(
+     actions::ActionId action_id,
+     const SuggestionChipConfig& config) {
++  if (IsYubiOsBlockedAiPageAction(action_id)) {
++    return;
++  }
+   if (config.priority == PageActionPriorityCategory::kUnknown &&
+       default_priorities_.contains(action_id)) {
+     // If the config does not specify the priority level, we fall back to the
+@@ -215,6 +242,9 @@ void PageActionControllerImpl::DoHideSuggestionChip(
+ void PageActionControllerImpl::ShowAnchoredMessage(
+     actions::ActionId action_id,
+     const AnchoredMessageConfig& config) {
++  if (IsYubiOsBlockedAiPageAction(action_id)) {
++    return;
++  }
+   if (config.priority != PageActionPriorityCategory::kUserInteraction &&
+       IsAnyPageActionBubbleShowing()) {
+     ShowSuggestionChip(action_id, {.priority = config.priority});
+diff --git a/chrome/browser/ui/views/location_bar/lens_overlay_homework_page_action_controller.cc b/chrome/browser/ui/views/location_bar/lens_overlay_homework_page_action_controller.cc
+index 9d5aa13..572af58 100644
+--- a/chrome/browser/ui/views/location_bar/lens_overlay_homework_page_action_controller.cc
++++ b/chrome/browser/ui/views/location_bar/lens_overlay_homework_page_action_controller.cc
+@@ -127,6 +127,15 @@ void LensOverlayHomeworkPageActionController::HandlePageActionEvent(
+ }
+ 
+ bool LensOverlayHomeworkPageActionController::ShouldShow() {
++  // Series 0042: yubiOS kill switch - the "Ask" (+ AI spark icon) homework /
++  // EDU action chip routes to Ask-Google-about-this-page / AI Mode and is
++  // gated only by Lens + optimization-guide EDU allowlists, never by
++  // AimEligibilityService. Never show it, never take the CallToActionLock,
++  // never count it as shown. Parenthesized constant = explicitly dead code
++  // for clang's -Wunreachable-code-aggressive (build/config/compiler).
++  if ((true)) {
++    return false;
++  }
+   if (!lens::ShouldShowLensOverlayEduActionChip(base::to_address(profile_))) {
+     return false;
+   }
+diff --git a/components/omnibox/browser/omnibox_field_trial.cc b/components/omnibox/browser/omnibox_field_trial.cc
+index d62a1f3..18daad9 100644
+--- a/components/omnibox/browser/omnibox_field_trial.cc
++++ b/components/omnibox/browser/omnibox_field_trial.cc
+@@ -637,6 +637,15 @@ bool IsAimOmniboxEntrypointEnabled(
+     const AimEligibilityService* aim_eligibility_service,
+     const AiModeButtonService* ai_mode_button_service,
+     const TemplateURLService* template_url_service) {
++  // Series 0042: yubiOS kill switch - the provenance gate replaces AI Mode.
++  // Series 0020 already returns false for a Google default search engine
++  // (IsAimEligible); the non-Google branch below never consults
++  // IsAimEligible (kAim3pEntrypoint + local/policy checks only), so close it
++  // here too. Parenthesized constant: explicitly dead code for clang's
++  // -Wunreachable-code-aggressive.
++  if ((true)) {
++    return false;
++  }
+   // `aim_eligibility_service` can be null in tests.
+   if (!aim_eligibility_service) {
+     return false;
