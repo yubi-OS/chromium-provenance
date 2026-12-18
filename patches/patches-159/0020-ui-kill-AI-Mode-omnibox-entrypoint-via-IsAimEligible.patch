@@ -1,0 +1,31 @@
+From 294267acfdd5dfc2e842cc64cc038dee25fce3f0 Mon Sep 17 00:00:00 2001
+From: OMNI-AGENT <foil-copy-overrate@duck.com>
+Date: Wed, 30 Sep 2026 14:11:17 -0700
+Subject: [PATCH 20/42] ui: kill AI Mode omnibox entrypoint via IsAimEligible -
+ IsAimOmniboxEntrypointEnabled and the aim page-action controller call it
+ DIRECTLY, bypassing the IsEligibleByServer switch (series 0015 fixup)
+
+---
+ components/omnibox/browser/aim_eligibility_service.cc | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/components/omnibox/browser/aim_eligibility_service.cc b/components/omnibox/browser/aim_eligibility_service.cc
+index c8d95a7..9b68971 100644
+--- a/components/omnibox/browser/aim_eligibility_service.cc
++++ b/components/omnibox/browser/aim_eligibility_service.cc
+@@ -461,6 +461,15 @@ bool AimEligibilityService::IsAimLocallyEligible() const {
+ }
+ 
+ bool AimEligibilityService::IsAimEligible() const {
++  // Series 0015 fixup: yubiOS kill switch - the provenance gate replaces AI
++  // Mode. The omnibox entrypoint check (omnibox_field_trial
++  // IsAimOmniboxEntrypointEnabled) calls IsAimEligible() DIRECTLY and never
++  // reaches IsEligibleByServer(), so the kill switch lives here as well.
++  // Parenthesized constant: explicitly dead code for clang's
++  // -Wunreachable-code-aggressive.
++  if ((true)) {
++    return false;
++  }
+   // Check local eligibility first.
+   if (!IsAimLocallyEligible()) {
+     return false;

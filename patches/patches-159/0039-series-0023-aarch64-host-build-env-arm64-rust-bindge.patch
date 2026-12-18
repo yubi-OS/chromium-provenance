@@ -1,0 +1,184 @@
+From 125b494811d56855841c333ce287c53dbd514db5 Mon Sep 17 00:00:00 2001
+From: OMNI-AGENT <foil-copy-overrate@users.noreply.github.com>
+Date: Fri, 23 Oct 2026 04:08:40 -0700
+Subject: [PATCH 39/42] series 0023: aarch64 host build env (arm64
+ rust/bindgen/crubit host tools, arm64 tsc, clang PRIVATE link fix)
+
+Rebased from patches-156/0039 onto 320e043c (Chromium 159.0.8154.112).
+
+- DEPS: no change. patches-156/0039 removed the gperf CIPD entry because
+  version:3@3.2 had no linux-arm64 instance. 159 pins
+  infra/3pp/tools/gperf version:3@3.2.chromium.1, which has one (ELF
+  aarch64), so the entry stays and DEPS is identical to the pin.
+  arm64-chromium-sync.yml (scripts/ci/cipd_arm64_guard.py) checks every
+  host-platform CIPD package and stages gperf from CIPD.
+- tools/rust/build_rust.py: RustTargetTriple() returns
+  aarch64-unknown-linux-gnu on aarch64; host LLVM built with the system
+  clang/cmake; on aarch64 no amd64 Debian sysroot (rustc links the system
+  glibc) and no linux-amd64 OpenSSL (system OpenSSL 3 via pkg-config). The
+  arm64 Debian sysroot is fetched instead, because build.py uses it as
+  CMAKE_SYSROOT for the host LLVM on aarch64 and host_tools.py needs it.
+  VendorForStdlib uses /usr/bin/cargo on aarch64 (the beta cargo is x86-64).
+- tools/rust/host_tools.py (new in 159): GetHostDebianSysroot() uses the
+  arm64 Debian sysroot on aarch64 instead of the hardcoded amd64 one, so
+  bindgen and Crubit host builds link against the sysroot the host LLVM
+  libraries were built with.
+- tools/rust/build_bindgen.py: FetchNcurseswLibrary() fetches
+  infra/3pp/static_libs/ncursesw/linux-arm64 (same version:2@6.0.chromium.1)
+  on aarch64.
+- third_party/typescript/typescript.py: native arm64 tsc on aarch64
+  (linux-arm64/src/lib/tsc, staged by arm64-chromium-sync.yml together with
+  Chromium's patched lib/*.d.ts).
+- tools/clang/translation_unit/CMakeLists.txt: target_link_libraries
+  PRIVATE keyword.
+---
+ third_party/typescript/typescript.py        |  5 +++++
+ tools/clang/translation_unit/CMakeLists.txt |  2 +-
+ tools/rust/build_bindgen.py                 |  9 ++++++++-
+ tools/rust/build_rust.py                    | 22 +++++++++++++++++++--
+ tools/rust/host_tools.py                    |  7 ++++++-
+ 5 files changed, 40 insertions(+), 5 deletions(-)
+
+diff --git a/third_party/typescript/typescript.py b/third_party/typescript/typescript.py
+index 7c2db71..2d87278 100755
+--- a/third_party/typescript/typescript.py
++++ b/third_party/typescript/typescript.py
+@@ -16,6 +16,11 @@ def GetBinaryPath():
+   else:
+     darwin_path = 'mac-amd64'
+ 
++  # aarch64 Linux: use the native arm64 tsc (@typescript/typescript-linux-arm64);
++  # the 3pp bundle at linux-amd64 is an x86-64 binary.
++  if platform.system() == 'Linux' and platform.machine() == 'aarch64':
++    return os_path.normpath(os_path.join(
++        os_path.dirname(__file__), 'linux-arm64', 'src', 'lib', 'tsc'))
+   return os_path.normpath(os_path.join(os_path.dirname(__file__), *{
+     'Darwin': (darwin_path, 'src', 'lib', 'tsc'),
+     'Linux': ('linux-amd64', 'src', 'lib', 'tsc'),
+diff --git a/tools/clang/translation_unit/CMakeLists.txt b/tools/clang/translation_unit/CMakeLists.txt
+index 9b4fd8b..326b668 100644
+--- a/tools/clang/translation_unit/CMakeLists.txt
++++ b/tools/clang/translation_unit/CMakeLists.txt
+@@ -8,7 +8,7 @@ add_llvm_executable(translation_unit
+   TranslationUnitGenerator.cpp
+   )
+ 
+-target_link_libraries(translation_unit
++target_link_libraries(translation_unit PRIVATE
+   clangAST
+   clangASTMatchers
+   clangAnalysis
+diff --git a/tools/rust/build_bindgen.py b/tools/rust/build_bindgen.py
+index 48c1531..b92e567 100755
+--- a/tools/rust/build_bindgen.py
++++ b/tools/rust/build_bindgen.py
+@@ -61,6 +61,8 @@ BINDGEN_CROSS_TARGET_BUILD_DIR = os.path.join(
+ )
+ 
+ NCURSESW_CIPD_LINUX_AMD_PATH = 'infra/3pp/static_libs/ncursesw/linux-amd64'
++# aarch64 host: CIPD has the same version for linux-arm64.
++NCURSESW_CIPD_LINUX_ARM_PATH = 'infra/3pp/static_libs/ncursesw/linux-arm64'
+ NCURSESW_CIPD_LINUX_AMD_VERSION = '6.0.chromium.1'
+ 
+ # TODO(crbug.com/558838938) Not all tests pass.
+@@ -73,8 +75,13 @@ EXCLUDED_TESTS = [
+ def FetchNcurseswLibrary():
+     assert sys.platform.startswith('linux')
+     ncursesw_dir = os.path.join(LLVM_BUILD_TOOLS_DIR, 'ncursesw')
++    ncursesw_path = (
++        NCURSESW_CIPD_LINUX_ARM_PATH
++        if platform.machine() in ('aarch64', 'arm64')
++        else NCURSESW_CIPD_LINUX_AMD_PATH
++    )
+     ncursesw_url = (
+-        f'{CIPD_DOWNLOAD_URL}/{NCURSESW_CIPD_LINUX_AMD_PATH}'
++        f'{CIPD_DOWNLOAD_URL}/{ncursesw_path}'
+         f'/+/version:2@{NCURSESW_CIPD_LINUX_AMD_VERSION}'
+     )
+ 
+diff --git a/tools/rust/build_rust.py b/tools/rust/build_rust.py
+index 27d0569..5b94b64 100755
+--- a/tools/rust/build_rust.py
++++ b/tools/rust/build_rust.py
+@@ -346,6 +346,9 @@ def InstallBetaPackage(package_dir, install_dir):
+ 
+ def VendorForStdlib(cargo_bin):
+     '''Runs `cargo vendor` to pull down standard library dependencies.'''
++    if platform.machine() == 'aarch64':
++        # ARM64 host: the fetched beta cargo is x86_64 and cannot execute.
++        cargo_bin = '/usr/bin/cargo'
+     os.chdir(RUST_SRC_DIR)
+ 
+     vendor_env = os.environ
+@@ -654,6 +657,8 @@ def RustTargetTriple():
+     elif sys.platform == 'win32':
+         return 'x86_64-pc-windows-msvc'
+     else:
++        if platform.machine() == 'aarch64':
++            return 'aarch64-unknown-linux-gnu'
+         return 'x86_64-unknown-linux-gnu'
+ 
+ 
+@@ -675,6 +680,9 @@ def BuildLLVMLibraries(skip_checkout, llvm_force_head_revision):
+         os.path.join(CLANG_SCRIPTS_DIR, 'build.py'),
+         '--disable-asserts',
+         '--no-tools',
++        '--use-system-cmake',
++        '--host-cc=/usr/bin/clang',
++        '--host-cxx=/usr/bin/clang++',
+         '--no-runtimes',
+         # PIC needed for Rust build (links LLVM into shared object)
+         '--pic',
+@@ -1000,7 +1008,14 @@ def main():
+         # Fetch sysroot we build rustc against. This ensures a minimum supported
+         # host (not Chromium target). Since the rustc linux package is for
+         # x86_64 only, that is the sole needed sysroot.
+-        debian_sysroot = DownloadDebianSysroot('amd64', args.skip_checkout)
++        if platform.machine() != 'aarch64':
++            debian_sysroot = DownloadDebianSysroot('amd64', args.skip_checkout)
++        else:
++            # aarch64 native build: rustc links the system glibc. The host
++            # LLVM (tools/clang/scripts/build.py uses it as CMAKE_SYSROOT on
++            # aarch64) and the host tools (tools/rust/host_tools.py) need
++            # the arm64 Debian sysroot, so fetch that one instead.
++            DownloadDebianSysroot('arm64', args.skip_checkout)
+ 
+     # Require zlib compression.
+     if sys.platform == 'win32':
+@@ -1019,7 +1034,10 @@ def main():
+     # is available.
+     if sys.platform != 'win32' and not args.sync_for_gnrt:
+         # Building cargo depends on OpenSSL.
+-        AddOpenSSLToEnv()
++        # aarch64 host: the 3pp package is linux-amd64 openssl 1.1.1 (too old, wrong arch);
++        # use the system OpenSSL 3.x via pkg-config instead.
++        if platform.machine() != 'aarch64':
++            AddOpenSSLToEnv()
+ 
+     xpy = XPy(zlib_path, libxml2_dirs, debian_sysroot, args.verbose)
+ 
+diff --git a/tools/rust/host_tools.py b/tools/rust/host_tools.py
+index 49ff40b..d2991c0 100644
+--- a/tools/rust/host_tools.py
++++ b/tools/rust/host_tools.py
+@@ -18,6 +18,7 @@ checkout, and which doesn't work on the toolchain bots.
+ import collections
+ import functools
+ import os
++import platform
+ import sys
+ 
+ from build_rust import (
+@@ -51,7 +52,11 @@ def GetHostDebianSysroot():
+     `build_rust.py` downloads it, so this function only computes the path.
+     """
+     assert sys.platform.startswith('linux')
+-    sysroot = DownloadDebianSysroot('amd64', skip_download=True)
++    # aarch64 host: build.py builds the host LLVM against the arm64 Debian
++    # sysroot (CMAKE_SYSROOT) and build_rust.py fetches that one, so host
++    # tools linking those LLVM libraries must use it too, not amd64.
++    arch = 'arm64' if platform.machine() in ('aarch64', 'arm64') else 'amd64'
++    sysroot = DownloadDebianSysroot(arch, skip_download=True)
+     if not os.path.isdir(sysroot):
+         raise RuntimeError(
+             f'{sysroot} not found.  Run `tools/rust/build_rust.py` first.'

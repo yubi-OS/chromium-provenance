@@ -1,0 +1,61 @@
+From 24a918af6e23a6a8b2a480a02d73860a94b20aea Mon Sep 17 00:00:00 2001
+From: OMNI-AGENT <foil-copy-overrate@duck.com>
+Date: Tue, 29 Sep 2026 22:29:43 -0700
+Subject: [PATCH 15/42] ui: disable AI Mode entry points and remove the AI
+ settings page (series 0015)
+
+---
+ chrome/browser/ui/webui/settings/settings_ui.cc     | 13 +++++++++----
+ .../omnibox/browser/aim_eligibility_service.cc      |  8 ++++++++
+ 2 files changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/chrome/browser/ui/webui/settings/settings_ui.cc b/chrome/browser/ui/webui/settings/settings_ui.cc
+index 8b71e2d..05f2bed 100644
+--- a/chrome/browser/ui/webui/settings/settings_ui.cc
++++ b/chrome/browser/ui/webui/settings/settings_ui.cc
+@@ -689,9 +689,13 @@ SettingsUI::SettingsUI(content::WebUI* web_ui)
+   // Within the AI subpage are separate sections for Glic, for GEIC, and for all
+   // other AI features. The visibility of these is separately controlled, but
+   // we want to show the subpage if any of them are enabled.
+-  html_source->AddBoolean("showAiPage", !ai_settings_section.empty() ||
+-                                            show_ai_features_section ||
+-                                            enable_ai_mode_search);
++  // Series 0015: yubiOS - the AI settings page is removed; the provenance
++  // gate's own settings (chrome://settings/provenance, series 0016) replace
++  // it. Forced off so the menu entry and page never appear. (The section
++  // inputs above are still consumed by aiSettingsSection,
++  // enableAiModeSearchSetting and showAiPageAiFeatureSection, so nothing is
++  // left unused.)
++  html_source->AddBoolean("showAiPage", false);
+   html_source->AddBoolean("showAiPageAiFeatureSection",
+                           show_ai_features_section);
+ 
+@@ -986,7 +990,8 @@ void SettingsUI::UpdateAiSettingsSection() {
+   update.Set("aiSettingsSection", ai_settings_section);
+   update.Set("glicDisallowedByAdmin", enablement.DisallowedByAdmin());
+   if (!ai_settings_section.empty()) {
+-    update.Set("showAiPage", true);
++    // Series 0015: yubiOS - the AI settings page stays removed.
++    update.Set("showAiPage", false);
+   }
+ 
+   content::WebUIDataSource::Update(
+diff --git a/components/omnibox/browser/aim_eligibility_service.cc b/components/omnibox/browser/aim_eligibility_service.cc
+index 1337973..c8d95a7 100644
+--- a/components/omnibox/browser/aim_eligibility_service.cc
++++ b/components/omnibox/browser/aim_eligibility_service.cc
+@@ -793,6 +793,14 @@ std::string AimEligibilityService::RequestSourceToString(RequestSource source) {
+ }
+ 
+ bool AimEligibilityService::IsEligibleByServer(bool server_eligibility) const {
++  // Series 0015: yubiOS kill switch — the provenance gate replaces AI Mode.
++  // Every eligibility check funnels through here; reporting ineligible
++  // removes the AI Mode omnibox button, popup, hint label, and NTP chips.
++  // Parenthesized constant: explicitly dead code for clang's
++  // -Wunreachable-code-aggressive.
++  if ((true)) {
++    return false;
++  }
+   if (!IsAimEligible()) {
+     return false;
+   }

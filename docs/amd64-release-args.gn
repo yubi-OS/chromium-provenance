@@ -1,0 +1,23 @@
+# Release build args for Antimony amd64, cross-compiled on the arm64 HIGH-MEM runner.
+# Base: Chromium 159.0.8154.112 (320e043c27115e490236803d38a3bac84239eff5), patches/patches-159/.
+#
+# arm64-chromium-build.yml copies this file to out/amd64-release/args.gn and replaces
+# @LLVM_HOST_INSTALL@ with the native aarch64 LLVM install path.
+#
+# Requires the clang_arm64_v8_x64 toolchain definition carried in patches-159
+# (formerly patches-156/0038) and the cross environment from docs/amd64-cross-build.md
+# inside the patched tree: amd64 sysroot, x86_64 Rust std, x86_64 clang runtimes
+# (libclang_rt.builtins.a, crtbegin/crtend) and the CFI ignorelists in the resource dir.
+
+is_debug = false
+is_component_build = false
+is_official_build = true
+chrome_pgo_phase = 0
+symbol_level = 0
+blink_symbol_level = 0
+v8_symbol_level = 0
+treat_warnings_as_errors = false
+target_cpu = "x64"
+use_siso = false
+clang_base_path = "@LLVM_HOST_INSTALL@"
+clang_use_chrome_plugins = false

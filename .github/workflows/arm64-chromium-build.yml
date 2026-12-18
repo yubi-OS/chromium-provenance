@@ -1,7 +1,27 @@
-name: Chromium ARM64 build content_shell
+name: Chromium ARM64 build (Antimony)
+
+# Builds the pinned, patched Chromium tree that arm64-chromium-sync.yml prepared
+# under /mnt/extended/chromium-build. Every step is resume-safe: re-dispatching
+# after a host halt or a timeout skips finished work (patches, toolchain) in
+# seconds and lets ninja continue where it stopped.
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: 'chrome-release (arm64 chrome + deb + rpm), content_shell (fast gate), amd64-release (x64 cross chrome + deb + rpm)'
+        type: choice
+        required: true
+        default: chrome-release
+        options:
+          - chrome-release
+          - content_shell
+          - amd64-release
+      jobs:
+        description: 'ninja -j (1-12; 6 is safe on the mmcblk0 card)'
+        type: string
+        required: true
+        default: '6'
 
 permissions:
   contents: read
@@ -10,71 +30,222 @@ concurrency:
   group: chromium-high-mem
   cancel-in-progress: false
 
+env:
+  BUILD_ROOT: /mnt/extended/chromium-build
+  LEGACY_ROOT: /home/ubuntu/chromium-build
+  SRC: /mnt/extended/chromium-build/src
+  DEPOT_TOOLS_UPDATE: '0'
+
 jobs:
-  build-content-shell:
+  build:
     if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 720
+    timeout-minutes: 4320
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ inputs.target }}
+      JOBS: ${{ inputs.jobs }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Preflight persistent tree
+      - name: Preflight (storage, pin, inputs, tree)
         run: |
           set -euo pipefail
           mkdir -p evidence
-          test -x /home/ubuntu/chromium-build/gn-cipd/gn
-          test -d /home/ubuntu/chromium-build/src/out/arm64-qual
-          git log -1 --format=%ct > /home/ubuntu/chromium-build/src/build/util/LASTCHANGE.committime
-          git -C /home/ubuntu/chromium-build/src rev-parse HEAD | tee evidence/src-head.txt
-          cp /home/ubuntu/chromium-build/src/out/arm64-qual/args.gn evidence/args.gn
-          df -h /home/ubuntu | tee evidence/disk-before.txt
-          /home/ubuntu/chromium-build/gn-cipd/gn --version | tee evidence/gn-version.txt
+          mountpoint -q /mnt/extended || { echo "::error::/mnt/extended is not mounted"; exit 1; }
+          [ -d "$SRC/.git" ] || { echo "::error::$SRC missing; run arm64-chromium-sync.yml first"; exit 1; }
+          if [ -e "$LEGACY_ROOT" ] || [ -L "$LEGACY_ROOT" ]; then
+            [ "$(readlink -f "$LEGACY_ROOT")" = "$(readlink -f "$BUILD_ROOT")" ] \
+              || { echo "::error::$LEGACY_ROOT does not resolve to $BUILD_ROOT"; exit 1; }
+          else
+            ln -s "$BUILD_ROOT" "$LEGACY_ROOT"
+          fi
+          sudo -n sysctl -w vm.dirty_background_bytes=16777216 vm.dirty_bytes=67108864 || true
+          sysctl vm.dirty_background_bytes vm.dirty_bytes | tee evidence/sysctl.txt
 
-      - name: Apply provenance-gate patches
+          [[ "$JOBS" =~ ^([1-9]|1[0-2])$ ]] || { echo "::error::jobs must be 1-12, got '$JOBS'"; exit 1; }
+          case "$TARGET" in
+            chrome-release) out=arm64-release; args=docs/arm64-release-args.gn
+                            ninja_targets="chrome chrome/installer/linux:stable_deb chrome/installer/linux:stable_rpm"
+                            need_x64=0; min_gb=100 ;;
+            content_shell)  out=arm64-qual; args=docs/arm64-qual-args.gn
+                            ninja_targets="content_shell"; need_x64=0; min_gb=60 ;;
+            amd64-release)  out=amd64-release; args=docs/amd64-release-args.gn
+                            ninja_targets="chrome chrome/installer/linux:stable_deb chrome/installer/linux:stable_rpm"
+                            need_x64=1; min_gb=100 ;;
+            *) echo "::error::unknown target '$TARGET'"; exit 1 ;;
+          esac
+          test -f "$args" || { echo "::error::$args missing from the overlay"; exit 1; }
+
+          ver=$(sed -nE 's/^\| Chromium stable \(Linux\) \| `([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)` \|.*/\1/p' PINNED.md)
+          sha=$(sed -nE 's/^\| Chromium commit \| `([0-9a-f]{40})` \|.*/\1/p' PINNED.md)
+          series=$(sed -nE 's/^\| Overlay patch series \| `(patches\/patches-[0-9]+)\/` \| ([0-9]+) patches.*/\1 \2/p' PINNED.md)
+          for v in "$ver" "$sha" "$series"; do
+            [ "$(printf '%s\n' "$v" | grep -c .)" = 1 ] || { echo "::error::cannot parse PINNED.md"; exit 1; }
+          done
+          head=$(git -C "$SRC" rev-parse HEAD)
+          [ "$head" = "$sha" ] || { echo "::error::src is at $head, PINNED.md says $sha; run arm64-chromium-sync.yml"; exit 1; }
+          cv=$(. "$SRC/chrome/VERSION" && echo "$MAJOR.$MINOR.$BUILD.$PATCH")
+          [ "$cv" = "$ver" ] || { echo "::error::chrome/VERSION $cv != $ver"; exit 1; }
+
+          avail_gb=$(df -BG --output=avail "$BUILD_ROOT" | tail -1 | tr -dc '0-9')
+          [ "$avail_gb" -ge "$min_gb" ] || { echo "::error::${avail_gb} GB free, $TARGET needs >= ${min_gb} GB"; exit 1; }
+
+          {
+            echo "PINNED_VERSION=$ver"
+            echo "PINNED_SHA=$sha"
+            echo "PATCH_DIR=${series% *}"
+            echo "PATCH_COUNT=${series#* }"
+            echo "OUT=out/$out"
+            echo "ARGS_TEMPLATE=$args"
+            echo "NINJA_TARGETS=$ninja_targets"
+            echo "NEED_X64=$need_x64"
+            echo "EVIDENCE=$GITHUB_WORKSPACE/evidence"
+          } | tee evidence/plan.txt >> "$GITHUB_ENV"
+          { date -u +%FT%TZ; nproc; free -h; df -h / "$BUILD_ROOT"; } | tee evidence/resources-before.txt
+
+      - name: Verify staged aarch64 host tools
+        working-directory: ${{ env.SRC }}
         run: |
           set -euo pipefail
-          if ls patches/patches-156/0*.patch > /dev/null 2>&1; then
-            if git -C /home/ubuntu/chromium-build/src apply --check --whitespace=nowarn patches/patches-156/0*.patch 2>/dev/null; then
-              git -C /home/ubuntu/chromium-build/src apply --whitespace=nowarn patches/patches-156/0*.patch
-              echo "patches applied"
+          bad=0
+          for f in buildtools/linux64/gn third_party/node/linux/node-linux-x64/bin/node \
+                   third_party/typescript/linux-amd64/src/lib/tsc third_party/gperf/cipd/bin/gperf; do
+            if file -L "$f" 2>/dev/null | grep -q 'ARM aarch64'; then
+              file -L "$f" | tee -a "$EVIDENCE/host-tools.txt"
             else
-              echo "patches already applied (branch state)"
+              echo "::error::$f is missing or not aarch64 (re-run arm64-chromium-sync.yml)"; bad=1
             fi
-            sudo -u ubuntu chown -R ubuntu:ubuntu /home/ubuntu/chromium-build/src/components/provenance_gate /home/ubuntu/chromium-build/src/content/shell
-          else
-            echo "no patches in overlay"
+          done
+          [ -f build/util/LASTCHANGE.committime ] || { echo "::error::LASTCHANGE.committime missing (re-run sync)"; bad=1; }
+          if [ "$NEED_X64" = 1 ]; then
+            [ -d build/linux/debian_bullseye_amd64-sysroot/usr/lib ] || { echo "::error::amd64 sysroot missing (re-run sync)"; bad=1; }
+            ls /proc/sys/fs/binfmt_misc/ 2>/dev/null | tee "$EVIDENCE/binfmt.txt" || true
+          fi
+          exit $bad
+
+      - name: Apply provenance-gate patch series (strict)
+        working-directory: ${{ env.SRC }}
+        run: |
+          set -euo pipefail
+          P="$GITHUB_WORKSPACE/$PATCH_DIR"
+          mapfile -t FWD < <(find "$P" -maxdepth 1 -name '0*.patch' | sort)
+          [ "${#FWD[@]}" -eq "$PATCH_COUNT" ] \
+            || { echo "::error::$PATCH_DIR has ${#FWD[@]} patches, PINNED.md declares $PATCH_COUNT"; exit 1; }
+          sha256sum "${FWD[@]}" | sed "s#$GITHUB_WORKSPACE/##" > "$EVIDENCE/patch-series.sha256"
+          # Applies patch N on top of patches 1..N-1 in a scratch index (a single
+          # `git apply --check p1 ... pN` call cannot chain edits to the same
+          # file), then rewrites only the paths that differ from pin + series.
+          # Any failing patch stops the run and is named; nothing is ignored.
+          bash "$GITHUB_WORKSPACE/scripts/ci/apply_series.sh" "$SRC" "$PINNED_SHA" "$EVIDENCE" "${FWD[@]}"
+          # Out-of-band root builds once left root-owned files; fail loudly instead of
+          # discovering it 6 hours into ninja.
+          if find components/provenance_gate ! -user "$(id -u)" -print -quit | grep -q .; then
+            sudo -n chown -R "$(id -u):$(id -g)" components/provenance_gate \
+              || { echo "::error::components/provenance_gate has files not owned by $(id -un)"; exit 1; }
           fi
 
-      - name: ninja content_shell (throttled)
-        working-directory: /home/ubuntu/chromium-build/src
-        timeout-minutes: 700
+      - name: Native aarch64 toolchain (LLVM, Rust, bindgen, Crubit, clang-format; cached)
+        timeout-minutes: 1800
         run: |
           set -euo pipefail
-          # Root-owned leftovers: out-of-band root builds (bridge/agent) can rewrite
-          # build.ninja during gn regen as root mode 600, which the runner user's
-          # ninja then cannot load. Chown the ninja bookkeeping files directly.
-          # Do NOT sweep the whole out dir with find -user root: a full-tree walk
-          # can hang for many minutes on this box's I/O and starve the job
-          # (verified 2026-09-28, run 36401162996).
-          sudo chown -f ubuntu:ubuntu out/arm64-qual/build.ninja out/arm64-qual/toolchain.ninja out/arm64-qual/.ninja_deps out/arm64-qual/.ninja_log 2>/dev/null || true
-          nice -n 19 ionice -c3 ninja -C out/arm64-qual -j 8 -l 10 content_shell 2>&1 | tee "$GITHUB_WORKSPACE/evidence/ninja-build.log" | tail -5
+          bash scripts/ci/native-toolchain.sh
+          grep '^LLVM_HOST_INSTALL=' "$GITHUB_ENV" | tail -1
 
-      - name: ELF verify content_shell
+      - name: gn gen
+        working-directory: ${{ env.SRC }}
         run: |
           set -euo pipefail
-          file /home/ubuntu/chromium-build/src/out/arm64-qual/content_shell | tee evidence/content-shell-elf.txt
-          # no `head` pipe here: SIGPIPE from `file` fails this step under pipefail
-          file /home/ubuntu/chromium-build/src/out/arm64-qual/*.so | tee -a evidence/content-shell-elf.txt
-          grep -q 'ARM aarch64' evidence/content-shell-elf.txt
-          { date -u +%FT%TZ; free -h; df -h /home/ubuntu; } | tee evidence/resources-after.txt
+          mkdir -p "$OUT"
+          sed "s#@LLVM_HOST_INSTALL@#$LLVM_HOST_INSTALL#" "$GITHUB_WORKSPACE/$ARGS_TEMPLATE" > "$OUT/args.gn.new"
+          if cmp -s "$OUT/args.gn.new" "$OUT/args.gn"; then rm "$OUT/args.gn.new"; else mv "$OUT/args.gn.new" "$OUT/args.gn"; fi
+          cp "$OUT/args.gn" "$EVIDENCE/args.gn"
+
+          # A run that died mid-ninja (host halt, timeout, cancel) can leave
+          # truncated objects that look fresh by mtime. Scrub zero-byte outputs,
+          # but only after an interrupted run: a full walk of the out dir is slow
+          # on this card, so it is bounded and skipped on clean resumes.
+          if [ -f "$OUT/.antimony-build-in-progress" ]; then
+            echo "previous run did not finish; scrubbing zero-byte outputs"
+            timeout 1800 nice -n 19 ionice -c3 find "$OUT" -xdev -type f \
+              \( -name '*.o' -o -name '*.a' -o -name '*.so' -o -name '*.rlib' -o -name '*.rmeta' \) \
+              -size 0 -print -delete | tee "$EVIDENCE/scrubbed-zero-byte.txt" | wc -l | sed 's/^/scrubbed: /' || true
+          fi
+          sudo -n chown -f "$(id -u):$(id -g)" "$OUT/build.ninja" "$OUT/toolchain.ninja" "$OUT/.ninja_deps" "$OUT/.ninja_log" 2>/dev/null || true
+          nice -n 19 buildtools/linux64/gn gen "$OUT" 2>&1 | tee "$EVIDENCE/gn-gen.txt"
+
+      - name: ninja (throttled)
+        working-directory: ${{ env.SRC }}
+        timeout-minutes: 4200
+        run: |
+          set -euo pipefail
+          touch "$OUT/.antimony-build-in-progress"
+          read -r -a targets <<< "$NINJA_TARGETS"
+          nice -n 19 ionice -c3 ninja -C "$OUT" -j "$JOBS" -l 8 "${targets[@]}" 2>&1 \
+            | tee "$EVIDENCE/ninja-build.log" | tail -15
+          rm -f "$OUT/.antimony-build-in-progress"
+
+      - name: Verify outputs (ELF arch, stripped inner binary, SHA256SUMS)
+        working-directory: ${{ env.SRC }}
+        run: |
+          set -euo pipefail
+          V="$EVIDENCE/verify.txt"
+          if [ "$TARGET" = content_shell ]; then
+            file "$OUT/content_shell" | tee "$V"
+            grep -q 'ARM aarch64' "$V"
+            exit 0
+          fi
+          if [ "$TARGET" = chrome-release ]; then
+            arch_re='ARM aarch64'; deb_arch=arm64; rpm_arch=aarch64
+          else
+            arch_re='x86-64'; deb_arch=amd64; rpm_arch=x86_64
+          fi
+          file "$OUT/chrome" | tee "$V"
+          grep -q "$arch_re" "$V" || { echo "::error::out chrome is not $arch_re"; exit 1; }
+
+          deb=$(find "$OUT" -maxdepth 1 -name "*_${PINNED_VERSION}-*_${deb_arch}.deb" -printf '%T@ %p\n' | sort -rn | sed -n '1s/^[^ ]* //p')
+          rpm=$(find "$OUT" -maxdepth 1 -name "*-${PINNED_VERSION}-*.${rpm_arch}.rpm" -printf '%T@ %p\n' | sort -rn | sed -n '1s/^[^ ]* //p')
+          [ -n "$deb" ] || { echo "::error::no ${deb_arch} .deb for $PINNED_VERSION in $OUT"; exit 1; }
+          [ -n "$rpm" ] || { echo "::error::no ${rpm_arch} .rpm for $PINNED_VERSION in $OUT"; exit 1; }
+
+          dpkg-deb -I "$deb" | tee -a "$V"
+          [ "$(dpkg-deb -f "$deb" Architecture)" = "$deb_arch" ] || { echo "::error::deb Architecture mismatch"; exit 1; }
+          case "$(dpkg-deb -f "$deb" Package)" in antimony*) ;; *) echo "::error::deb Package is not antimony*"; exit 1 ;; esac
+
+          x=$(mktemp -d -p "$BUILD_ROOT")
+          trap 'rm -rf "$x"' EXIT
+          dpkg-deb -x "$deb" "$x"
+          inner=$(find "$x/opt" -type f -name chrome -print -quit)
+          [ -n "$inner" ] || { echo "::error::no inner chrome binary in $deb"; exit 1; }
+          file "$inner" | tee -a "$V"
+          file "$inner" | grep -q "$arch_re" || { echo "::error::inner chrome is not $arch_re"; exit 1; }
+          symtabs=$(readelf -S "$inner" | grep -c '\.symtab' || true)
+          echo "inner .symtab sections: $symtabs" | tee -a "$V"
+          [ "$symtabs" = 0 ] || { echo "::error::inner chrome is not stripped"; exit 1; }
+
+          if command -v rpm >/dev/null 2>&1; then
+            rpm -qp --qf '%{NAME} %{VERSION}-%{RELEASE} %{ARCH}\n' "$rpm" | tee -a "$V"
+            [ "$(rpm -qp --qf '%{ARCH}' "$rpm")" = "$rpm_arch" ] || { echo "::error::rpm arch mismatch"; exit 1; }
+          fi
+
+          ( cd "$OUT" && sha256sum "$(basename "$deb")" "$(basename "$rpm")" ) | tee "$OUT/SHA256SUMS-$TARGET" "$EVIDENCE/SHA256SUMS"
+          ls -l "$deb" "$rpm" | tee -a "$V"
+          { date -u +%FT%TZ; free -h; df -h "$BUILD_ROOT"; } | tee "$EVIDENCE/resources-after.txt"
+
+      - name: Compress build log
+        if: always()
+        run: |
+          [ -f evidence/ninja-build.log ] && gzip -f evidence/ninja-build.log || true
 
       - name: Upload build evidence
         if: always()
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: arm64-content-shell
+          name: arm64-build-${{ inputs.target }}
           path: evidence/
           retention-days: 7
           if-no-files-found: error

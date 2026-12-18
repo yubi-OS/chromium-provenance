@@ -1,5 +1,10 @@
 name: Chromium ARM64 sync and GN
 
+# Syncs the Chromium tree pinned in PINNED.md onto the HIGH-MEM runner's
+# /mnt/extended disk, stages the aarch64 host tools that DEPS still ships as
+# x86-64 (node, tsc, clang-format is handled by the build workflow), and proves
+# `gn gen` works. Safe to re-run: every step is idempotent.
+
 on:
   workflow_dispatch:
 
@@ -10,80 +15,282 @@ concurrency:
   group: chromium-high-mem
   cancel-in-progress: false
 
+env:
+  BUILD_ROOT: /mnt/extended/chromium-build
+  LEGACY_ROOT: /home/ubuntu/chromium-build
+  CHROMIUM_URL: https://chromium.googlesource.com/chromium/src.git
+  DEPOT_TOOLS_UPDATE: '0'
+  # Native tsc for the TypeScript version pinned in DEPS
+  # (chromium/third_party/typescript/linux-amd64 version:2@7.0.2 at 159.0.8154.112).
+  # Bump both together; the stage step fails if DEPS moves to another version.
+  TSC_ARM64_VERSION: 7.0.2
+  TSC_ARM64_SHA512: Qh4eU4/y3yDjnfjjyPYihMj5/ODIlmt+Bzu17OI+fiSRDW57QmU5SiN63exPRNJPKUzcc1INa1NXdrJ+MqHjUQ==
+
 jobs:
   sync-and-gn:
     if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 480
+    timeout-minutes: 600
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Prepare build dir and evidence
+
+      - name: Storage guard (/mnt/extended) and legacy path
         run: |
           set -euo pipefail
-          mkdir -p evidence /home/ubuntu/chromium-build
-          df -h /home/ubuntu | tee evidence/disk-before.txt
-      - name: Install depot_tools
-        run: |
-          set -euo pipefail
-          if [ ! -d /home/ubuntu/chromium-build/depot_tools/.git ]; then
-            git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git /home/ubuntu/chromium-build/depot_tools
+          mkdir -p evidence
+          # After a reboot /mnt/extended can come up unmounted; building into the
+          # empty mountpoint would fill / (85 GB free) instead of the 1 TB card.
+          if ! mountpoint -q /mnt/extended; then
+            echo "::error::/mnt/extended is not mounted. Unlock/mount it on the host, then re-run."
+            exit 1
+          fi
+          mkdir -p "$BUILD_ROOT"
+          test -w "$BUILD_ROOT" || { echo "::error::$BUILD_ROOT is not writable by $(id -un)"; exit 1; }
+          if [ -L "$LEGACY_ROOT" ]; then
+            target="$(readlink -f "$LEGACY_ROOT")"
+            [ "$target" = "$(readlink -f "$BUILD_ROOT")" ] \
+              || { echo "::error::$LEGACY_ROOT points to $target, expected $BUILD_ROOT"; exit 1; }
+          elif [ -d "$LEGACY_ROOT" ]; then
+            if [ -z "$(ls -A "$LEGACY_ROOT")" ]; then
+              rmdir "$LEGACY_ROOT"
+              ln -s "$BUILD_ROOT" "$LEGACY_ROOT"
+            else
+              echo "::error::$LEGACY_ROOT is a non-empty directory; move its contents to $BUILD_ROOT and remove it (this workflow never deletes data)."
+              exit 1
+            fi
+          elif [ -e "$LEGACY_ROOT" ]; then
+            echo "::error::$LEGACY_ROOT exists and is not a directory or symlink"; exit 1
           else
-            git -C /home/ubuntu/chromium-build/depot_tools pull --ff-only
+            ln -s "$BUILD_ROOT" "$LEGACY_ROOT"
           fi
-      - name: gclient config
-        working-directory: /home/ubuntu/chromium-build
+          ls -ld "$LEGACY_ROOT" | tee evidence/legacy-root.txt
+          avail_gb=$(df -BG --output=avail "$BUILD_ROOT" | tail -1 | tr -dc '0-9')
+          { date -u +%FT%TZ; findmnt /mnt/extended; df -h / "$BUILD_ROOT"; } | tee evidence/disk-before.txt
+          [ "$avail_gb" -ge 120 ] || { echo "::error::only ${avail_gb} GB free on /mnt/extended (need >= 120)"; exit 1; }
+
+      - name: Throttle writeback (mmcblk0 fragility)
         run: |
           set -euo pipefail
-          export PATH="$PWD/depot_tools:$PATH"
-          if [ ! -f .gclient ]; then
-            gclient config --name=src https://chromium.googlesource.com/chromium/src.git --unmanaged
-          fi
-          cat .gclient | tee "$GITHUB_WORKSPACE/evidence/gclient-config.txt"
-      - name: Sync pinned revision without hooks
-        working-directory: /home/ubuntu/chromium-build
-        timeout-minutes: 450
+          sudo -n sysctl -w vm.dirty_background_bytes=16777216 vm.dirty_bytes=67108864 || true
+          sysctl vm.dirty_background_bytes vm.dirty_bytes | tee evidence/sysctl.txt
+
+      - name: Parse pin from PINNED.md
         run: |
           set -euo pipefail
-          export PATH="$PWD/depot_tools:$PATH"
-          nice -n 19 ionice -c3 gclient sync --revision src@507c6ee3e2f3b2ca0e660547e5b9ea4820c67f4c --nohooks --no-history --jobs 4 2>&1 | tail -40 | tee "$GITHUB_WORKSPACE/evidence/sync-tail.txt"
+          ver=$(sed -nE 's/^\| Chromium stable \(Linux\) \| `([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)` \|.*/\1/p' PINNED.md)
+          sha=$(sed -nE 's/^\| Chromium commit \| `([0-9a-f]{40})` \|.*/\1/p' PINNED.md)
+          [ "$(printf '%s\n' "$ver" | grep -c .)" = 1 ] || { echo "::error::cannot parse the Chromium version row in PINNED.md"; exit 1; }
+          [ "$(printf '%s\n' "$sha" | grep -c .)" = 1 ] || { echo "::error::cannot parse the Chromium commit row in PINNED.md"; exit 1; }
+          {
+            echo "PINNED_VERSION=$ver"
+            echo "PINNED_SHA=$sha"
+            echo "SRC=$BUILD_ROOT/src"
+          } >> "$GITHUB_ENV"
+          printf 'version=%s\ncommit=%s\n' "$ver" "$sha" | tee evidence/pin.txt
+
+      - name: depot_tools
+        run: |
+          set -euo pipefail
+          if [ ! -d "$BUILD_ROOT/depot_tools/.git" ]; then
+            git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$BUILD_ROOT/depot_tools"
+          else
+            git -C "$BUILD_ROOT/depot_tools" pull --ff-only
+          fi
+          git -C "$BUILD_ROOT/depot_tools" rev-parse HEAD | tee evidence/depot-tools-rev.txt
+
+      - name: Write .gclient (unmanaged src, arm64 + x64 targets)
+        working-directory: ${{ env.BUILD_ROOT }}
+        run: |
+          set -euo pipefail
+          # managed=False: `gclient sync` (no --revision) leaves src at whatever
+          # HEAD the next step checked out and reads DEPS from the working tree
+          # ("unmanaged solution; skipping src"). Passing --revision src@SHA would
+          # override that and make gclient manage (and reset) src.
+          # target_cpu adds x64: gclient then fetches the amd64 sysroot as a GCS
+          # dep for the amd64 cross build (the arm64 one comes from host_cpu).
+          # custom_deps None cannot drop CIPD packages (CipdDependency still
+          # registers the package for `cipd ensure`); see scripts/ci/cipd_arm64_guard.py.
+          python3 - "$CHROMIUM_URL" <<'PY'
+          import sys
+          url = sys.argv[1]
+          text = (
+              'solutions = [\n'
+              '  {\n'
+              '    "name": "src",\n'
+              f'    "url": "{url}",\n'
+              '    "managed": False,\n'
+              '    "custom_deps": {},\n'
+              '    "custom_vars": {},\n'
+              '  },\n'
+              ']\n'
+              'target_cpu = ["arm64", "x64"]\n'
+          )
+          try:
+              old = open('.gclient').read()
+          except FileNotFoundError:
+              old = None
+          if old != text:
+              open('.gclient', 'w').write(text)
+          print(text)
+          PY
+          cp .gclient "$GITHUB_WORKSPACE/evidence/gclient-config.txt"
+
+      - name: Check out src at the pinned commit
+        working-directory: ${{ env.BUILD_ROOT }}
+        run: |
+          set -euo pipefail
+          if [ ! -d src/.git ]; then
+            git init -q src
+            git -C src remote add origin "$CHROMIUM_URL"
+          fi
+          git -C src remote set-url origin "$CHROMIUM_URL"
+          head=$(git -C src rev-parse -q --verify HEAD 2>/dev/null || true)
+          if [ "$head" != "$PINNED_SHA" ]; then
+            nice -n 19 ionice -c3 git -C src fetch --depth=2 --no-tags origin "$PINNED_SHA"
+            git -C src checkout -f -q "$PINNED_SHA"
+            echo "checked out $PINNED_SHA (was ${head:-none})"
+          else
+            echo "src already at $PINNED_SHA; patched files (if any) left in place"
+          fi
           git -C src rev-parse HEAD | tee "$GITHUB_WORKSPACE/evidence/src-head.txt"
-          git -C src rev-parse HEAD | grep -q '^507c6ee3e2f3b2ca0e660547e5b9ea4820c67f4c$'
-      - name: Record resource state after sync
+          grep -q "^$PINNED_SHA\$" "$GITHUB_WORKSPACE/evidence/src-head.txt"
+          v=$(. src/chrome/VERSION && echo "$MAJOR.$MINOR.$BUILD.$PATCH")
+          echo "chrome/VERSION=$v" | tee -a "$GITHUB_WORKSPACE/evidence/src-head.txt"
+          [ "$v" = "$PINNED_VERSION" ] || { echo "::error::chrome/VERSION $v != PINNED.md $PINNED_VERSION"; exit 1; }
+          if ! git -C src diff --quiet "$PINNED_SHA" -- DEPS; then
+            echo "::warning::src/DEPS differs from $PINNED_SHA (assume-unchanged or a DEPS-touching patch); syncing the on-disk DEPS"
+            git -C src diff "$PINNED_SHA" -- DEPS > "$GITHUB_WORKSPACE/evidence/deps-local-diff.patch" || true
+          fi
+
+      - name: CIPD linux-arm64 guard
+        working-directory: ${{ env.BUILD_ROOT }}
         run: |
           set -euo pipefail
-          { date -u +%FT%TZ; nproc; free -h; df -h /home/ubuntu; du -sh /home/ubuntu/chromium-build/src 2>/dev/null || true; } | tee evidence/resources-after-sync.txt
-      - name: Fetch prebuilt gn (CIPD linux-arm64)
-        working-directory: /home/ubuntu/chromium-build
+          # At 159.0.8154.112 every active host-platform (platform-placeholder) package resolves on
+          # linux-arm64 (gperf moved to 3.2.chromium.1, which has an arm64 build;
+          # reclient is gone from DEPS), so this is a pure check. --fix may drop
+          # only the gperf entry; anything else missing stops the run.
+          python3 "$GITHUB_WORKSPACE/scripts/ci/cipd_arm64_guard.py" \
+            --deps src/DEPS --target-cpu x64 \
+            --json-out "$GITHUB_WORKSPACE/evidence/cipd-arm64.json" \
+            --fix --allow-drop src/third_party/gperf/cipd \
+            | tee "$GITHUB_WORKSPACE/evidence/cipd-arm64.txt"
+
+      - name: gclient sync (no hooks, throttled)
+        working-directory: ${{ env.BUILD_ROOT }}
+        timeout-minutes: 480
         run: |
           set -euo pipefail
-          export PATH="$PWD/depot_tools:$PATH"
-          echo "gn/gn/linux-arm64 NiNl49qPQkD69P3Ou9yieBc5pI9WN5v0Vso_IW0ySCwC" > gn.ensure
-          cipd ensure -root gn-cipd -ensure-file gn.ensure 2>&1 | tail -3 | tee "$GITHUB_WORKSPACE/evidence/gn-cipd.txt"
-          file gn-cipd/gn | tee "$GITHUB_WORKSPACE/evidence/gn-elf.txt"
-          gn-cipd/gn --version | tee -a "$GITHUB_WORKSPACE/evidence/gn-elf.txt"
-          test -x gn-cipd/gn
-      - name: gn gen with system clang
-        working-directory: /home/ubuntu/chromium-build/src
+          export PATH="$BUILD_ROOT/depot_tools:$PATH"
+          nice -n 19 ionice -c3 gclient sync --nohooks --no-history --jobs 4 2>&1 \
+            | tee "$GITHUB_WORKSPACE/evidence/sync.log" | tail -40
+          git -C src rev-parse HEAD | grep -q "^$PINNED_SHA\$" \
+            || { echo "::error::gclient moved src off $PINNED_SHA"; exit 1; }
+          { date -u +%FT%TZ; nproc; free -h; df -h "$BUILD_ROOT"; } | tee "$GITHUB_WORKSPACE/evidence/resources-after-sync.txt"
+
+      - name: Generated files from DEPS hooks (lastchange family)
         run: |
           set -euo pipefail
-          git log -1 --format=%ct > build/util/LASTCHANGE.committime
-          cat > ../gn-args.gn <<'EOF'
-          is_debug = false
-          is_component_build = true
-          symbol_level = 0
-          blink_symbol_level = 0
-          v8_symbol_level = 0
-          clang_base_path = "/usr"
-          clang_use_chrome_plugins = false
-          treat_warnings_as_errors = false
-          EOF
-          ARGS=$(tr '\n' ' ' < ../gn-args.gn)
-          ../gn-cipd/gn gen out/arm64-qual --args="$ARGS" 2>&1 | tee "$GITHUB_WORKSPACE/evidence/gn-gen.txt"
+          python3 scripts/ci/run_selected_hooks.py --root "$BUILD_ROOT" | tee evidence/hooks.txt
+          test -s "$SRC/build/util/LASTCHANGE"
+          test -s "$SRC/build/util/LASTCHANGE.committime"
+          tee -a evidence/hooks.txt < "$SRC/build/util/LASTCHANGE"
+
+      - name: Stage aarch64 host tools (gn, gperf, node, tsc, sysroots)
+        working-directory: ${{ env.SRC }}
+        run: |
+          set -euo pipefail
+          E="$GITHUB_WORKSPACE/evidence/host-tools.txt"
+          : > "$E"
+          is_aarch64() { [ -e "$1" ] && file -L "$1" | grep -q 'ARM aarch64'; }
+
+          # gn: DEPS fetches gn/gn/linux-<host arch> into buildtools/linux64, which is
+          # the arm64 build on this host. The old pinned gn-cipd instance belongs to
+          # the 153 pin and must not be used with 159.
+          is_aarch64 buildtools/linux64/gn || { echo "::error::buildtools/linux64/gn is not aarch64"; exit 1; }
+          mkdir -p "$BUILD_ROOT/gn-cipd"
+          ln -sfn "$SRC/buildtools/linux64/gn" "$BUILD_ROOT/gn-cipd/gn"
+          { file -L buildtools/linux64/gn; buildtools/linux64/gn --version; } | tee -a "$E"
+
+          # gperf: CIPD has linux-arm64 for version:3@3.2.chromium.1. Fall back to
+          # the host gperf only if DEPS lost the entry.
+          if ! is_aarch64 third_party/gperf/cipd/bin/gperf; then
+            mkdir -p third_party/gperf/cipd/bin
+            ln -sfn /usr/bin/gperf third_party/gperf/cipd/bin/gperf
+          fi
+          { file -L third_party/gperf/cipd/bin/gperf; third_party/gperf/cipd/bin/gperf --version | sed -n 1p; } | tee -a "$E"
+
+          # node: third_party/node/node.py hardcodes linux/node-linux-x64/bin/node
+          # on Linux, and DEPS ships the x86-64 build. Point it at the host node.
+          N=third_party/node/linux/node-linux-x64/bin/node
+          test -e "$N" || { echo "::error::$N missing after sync"; exit 1; }
+          if ! is_aarch64 "$N"; then
+            [ -e "$N.x64" ] || mv -f "$N" "$N.x64"
+            ln -sfn /usr/bin/node "$N"
+          fi
+          { file -L "$N"; "$N" --version; } | tee -a "$E"
+
+          # tsc: tsgo.gni and typescript.py use linux-amd64/src/lib/tsc on every
+          # Linux host. Swap only the binary for the native arm64 build of the
+          # same version; keep Chromium's patched lib/*.d.ts from the CIPD
+          # package (innerHTML/src TrustedTypes setters, HTMLElement.hidden).
+          want=$(python3 - <<'PY'
+          import re
+          s = open('DEPS').read()
+          m = re.search(r"'package': 'chromium/third_party/typescript/linux-amd64',\s*'version': 'version:2@([0-9.]+)'", s)
+          print(m.group(1) if m else '')
+          PY
+          )
+          [ "$want" = "$TSC_ARM64_VERSION" ] || { echo "::error::DEPS pins TypeScript '$want' but the workflow pins $TSC_ARM64_VERSION; update TSC_ARM64_VERSION/SHA512"; exit 1; }
+          TS=third_party/typescript
+          if ! is_aarch64 "$TS/linux-amd64/src/lib/tsc"; then
+            tmp=$(mktemp -d)
+            curl -fsSL -o "$tmp/ts.tgz" "https://registry.npmjs.org/@typescript/typescript-linux-arm64/-/typescript-linux-arm64-${TSC_ARM64_VERSION}.tgz"
+            got=$(openssl dgst -sha512 -binary "$tmp/ts.tgz" | base64 -w0)
+            [ "$got" = "$TSC_ARM64_SHA512" ] || { echo "::error::tsc tarball sha512 mismatch: $got"; exit 1; }
+            tar -xzf "$tmp/ts.tgz" -C "$tmp" package/lib/tsc
+            is_aarch64 "$tmp/package/lib/tsc" || { echo "::error::npm tsc is not aarch64"; exit 1; }
+            [ -e "$TS/linux-amd64/src/lib/tsc.x64" ] || mv -f "$TS/linux-amd64/src/lib/tsc" "$TS/linux-amd64/src/lib/tsc.x64"
+            install -m 0755 "$tmp/package/lib/tsc" "$TS/linux-amd64/src/lib/tsc"
+            rm -rf "$tmp"
+          fi
+          # Mirror for trees whose typescript.py selects linux-arm64 on aarch64.
+          mkdir -p "$TS/linux-arm64/src/lib"
+          cp -a "$TS/linux-amd64/src/lib/." "$TS/linux-arm64/src/lib/"
+          rm -f "$TS/linux-arm64/src/lib/tsc.x64"
+          { file -L "$TS/linux-amd64/src/lib/tsc"; "$TS/linux-amd64/src/lib/tsc" --version; } | tee -a "$E"
+
+          # Sysroots: both come from gclient GCS deps (.gclient target_cpu).
+          # install-sysroot.py wipes and re-downloads a GCS-managed sysroot, so it
+          # runs only as a fallback when gclient did not provide one.
+          for arch in arm64 amd64; do
+            d=build/linux/debian_bullseye_${arch}-sysroot
+            if [ ! -d "$d/usr/lib" ]; then
+              python3 build/linux/sysroot_scripts/install-sysroot.py --arch="$arch"
+            fi
+            echo "$d: $(du -sh "$d" | cut -f1)" | tee -a "$E"
+          done
+
+      - name: gn gen smoke check (out/arm64-qual)
+        working-directory: ${{ env.SRC }}
+        run: |
+          set -euo pipefail
+          llvm="$SRC/third_party/rust-toolchain-intermediate/llvm-host-install"
+          [ -x "$llvm/bin/clang" ] && file -L "$llvm/bin/clang" | grep -q 'ARM aarch64' || llvm=/usr
+          mkdir -p out/arm64-qual
+          sed "s#@LLVM_HOST_INSTALL@#$llvm#" "$GITHUB_WORKSPACE/docs/arm64-qual-args.gn" > out/arm64-qual/args.gn.new
+          if cmp -s out/arm64-qual/args.gn.new out/arm64-qual/args.gn; then rm out/arm64-qual/args.gn.new; else mv out/arm64-qual/args.gn.new out/arm64-qual/args.gn; fi
+          cp out/arm64-qual/args.gn "$GITHUB_WORKSPACE/evidence/arm64-qual-args.gn"
+          nice -n 19 buildtools/linux64/gn gen out/arm64-qual 2>&1 | tee "$GITHUB_WORKSPACE/evidence/gn-gen.txt"
+
       - name: Upload sync evidence
         if: always()
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: arm64-sync
           path: evidence/
