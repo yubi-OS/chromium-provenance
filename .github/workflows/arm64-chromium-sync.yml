@@ -8,6 +8,10 @@ name: Chromium ARM64 sync and GN
 on:
   workflow_dispatch:
     inputs:
+      diagnostics_only:
+        description: 'Read startup inputs only; no wrapper execution or dependency sync'
+        type: boolean
+        default: false
       setup_only:
         description: 'Check runner setup only; no checkout or Chromium sync'
         type: boolean
@@ -36,8 +40,55 @@ env:
   TSC_ARM64_SHA512: Qh4eU4/y3yDjnfjjyPYihMj5/ODIlmt+Bzu17OI+fiSRDW57QmU5SiN63exPRNJPKUzcc1INa1NXdrJ+MqHjUQ==
 
 jobs:
+  startup-diagnostics:
+    if: github.ref == 'refs/heads/main' && inputs.diagnostics_only
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 3
+    steps:
+      - name: Read the pinned gclient startup inputs without syncing
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          CHROMIUM_PIN: 320e043c27115e490236803d38a3bac84239eff5
+          DEPOT_PIN: f16280dcfa3b87960a46ddd57f019f0f6a66c683
+        run: |
+          set -euo pipefail
+          [ "$ACTUAL_RUNNER" = ubuntu ] || { echo '::error::Diagnostics require runner ubuntu'; exit 1; }
+          test "$(findmnt -n -o UUID -T "$BUILD_ROOT")" = 57efa9d9-e082-4fa7-a7ae-0808b48012bd
+          printf '%s boot=%s stage=verified-volume\n' "$(date -u +%FT%TZ)" "$(cat /proc/sys/kernel/random/boot_id)"
+          src="$BUILD_ROOT/src"
+          depot="$BUILD_ROOT/depot_tools"
+          test "$(git -C "$src" rev-parse --verify HEAD)" = "$CHROMIUM_PIN"
+          test "$(git -C "$depot" rev-parse --verify HEAD)" = "$DEPOT_PIN"
+          test -f "$src/DEPS" && test ! -L "$src/DEPS" || exit 1
+          test "$(git hash-object --no-filters -- "$src/DEPS")" = "$(git -C "$src" rev-parse --verify "$CHROMIUM_PIN:DEPS")"
+          python3 -I -B - "$BUILD_ROOT/.gclient" "$src/DEPS" <<'PY'
+          import ast
+          import pathlib
+          import sys
+
+          for name in sys.argv[1:]:
+              path = pathlib.Path(name)
+              if path.is_symlink() or not path.is_file():
+                  raise SystemExit(f"Invalid input: {path.name}")
+              with path.open("rb") as handle:
+                  source = handle.read(262145)
+              if len(source) > 262144:
+                  raise SystemExit(f"Input exceeds limit: {path.name}")
+              ast.parse(source, filename=path.name)
+              print(f"AST parsed: {path.name}, {len(source)} bytes (not executed)")
+          PY
+          for name in gclient gclient.py vpython3; do
+            git -C "$depot" ls-tree "$DEPOT_PIN" -- "$name"
+          done
+          git -C "$depot" show "$DEPOT_PIN:gclient" | sed -n '1,80p'
+          git -C "$depot" show "$DEPOT_PIN:gclient.py" \
+            | grep -nE 'def CMDvalidate|RunOnDeps\("validate"|options\.noprehooks|if self\._should_sync' \
+            | head -15 || true
+          printf '%s stage=static-inputs-complete\n' "$(date -u +%FT%TZ)"
+
   setup-probe:
-    if: github.ref == 'refs/heads/main' && inputs.setup_only
+    if: github.ref == 'refs/heads/main' && inputs.setup_only && !inputs.diagnostics_only
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 5
     steps:
@@ -54,7 +105,7 @@ jobs:
           printf 'Runner %s passed job initialization. No checkout or sync was run.\n' "$ACTUAL_RUNNER"
 
   sync-and-gn:
-    if: github.ref == 'refs/heads/main' && !inputs.setup_only
+    if: github.ref == 'refs/heads/main' && !inputs.setup_only && !inputs.diagnostics_only
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 600
     defaults:
