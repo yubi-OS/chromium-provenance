@@ -77,6 +77,17 @@ jobs:
           [ "$(git -C "$BUILD_ROOT/src" rev-parse --verify HEAD)" = "$sha" ] \
             || { echo '::error::Existing checkout is not at the pinned commit; left untouched'; exit 1; }
           git -C "$BUILD_ROOT/src" cat-file -e "$sha:DEPS"
+          (
+            cd "$BUILD_ROOT/src"
+            test -d chrome && test ! -L chrome || exit 1
+            for f in DEPS chrome/VERSION; do
+              test -f "$f" && test ! -L "$f" || exit 1
+              [ "$(git hash-object --no-filters -- "$f")" = "$(git rev-parse --verify "$sha:$f")" ] || {
+                printf '::error::Live %s differs from the pinned Git object; left untouched\n' "$f"
+                exit 1
+              }
+            done
+          )
 
       - name: Check build storage and legacy path
         run: |
@@ -220,12 +231,37 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$BUILD_ROOT/depot_tools:$PATH"
-          echo "Starting dependency sync with one worker at $(date -u +%FT%TZ)"
+          log_root="$BUILD_ROOT/.sync-evidence"
+          mkdir -p -m 0700 -- "$log_root"
+          test -d "$log_root"
+          test ! -L "$log_root"
+          log_dir="$log_root/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -m 0700 -- "$log_dir"
+          depot_rev=$(git -C "$BUILD_ROOT/depot_tools" rev-parse --verify HEAD)
+          boot_id=$(cat /proc/sys/kernel/random/boot_id)
+          {
+            printf 'Dependency sync start (one worker): %s\n' "$(date -u +%FT%TZ)"
+            printf 'Run %s attempt %s; Chromium %s; depot_tools %s\n' \
+              "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$PINNED_SHA" "$depot_rev"
+            printf 'Boot ID: %s\n' "$boot_id"
+          } | tee "$log_dir/sync.log"
           PYTHONUNBUFFERED=1 nice -n 19 ionice -c3 gclient sync --nohooks --no-history --jobs 1 2>&1 \
-            | tee "$GITHUB_WORKSPACE/evidence/sync.log"
+            | tee -a "$log_dir/sync.log"
           git -C src rev-parse HEAD | grep -q "^$PINNED_SHA\$" \
             || { echo "::error::gclient moved src off $PINNED_SHA"; exit 1; }
           { date -u +%FT%TZ; nproc; free -h; df -h "$BUILD_ROOT"; } | tee "$GITHUB_WORKSPACE/evidence/resources-after-sync.txt"
+
+      - name: Collect retained sync output
+        if: always()
+        run: |
+          set -euo pipefail
+          log_root="$BUILD_ROOT/.sync-evidence"
+          log_dir="$log_root/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          log="$log_dir/sync.log"
+          if [ ! -L "$log_root" ] && [ ! -L "$log_dir" ] && [ -f "$log" ] && [ ! -L "$log" ]; then
+            mkdir -p "$GITHUB_WORKSPACE/evidence"
+            cp -- "$log" "$GITHUB_WORKSPACE/evidence/sync.log"
+          fi
 
       - name: Generated files from DEPS hooks (lastchange family)
         run: |
