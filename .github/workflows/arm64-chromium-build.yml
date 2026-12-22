@@ -56,7 +56,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p evidence
-          mountpoint -q /mnt/extended || { echo "::error::/mnt/extended is not mounted"; exit 1; }
+          [ -d "$BUILD_ROOT" ] && [ -w "$BUILD_ROOT" ] || { echo "::error::$BUILD_ROOT is missing or not writable by $(id -un); check build storage"; exit 1; }
           [ -d "$SRC/.git" ] || { echo "::error::$SRC missing; run arm64-chromium-sync.yml first"; exit 1; }
           if [ -e "$LEGACY_ROOT" ] || [ -L "$LEGACY_ROOT" ]; then
             [ "$(readlink -f "$LEGACY_ROOT")" = "$(readlink -f "$BUILD_ROOT")" ] \
@@ -106,7 +106,7 @@ jobs:
             echo "NEED_X64=$need_x64"
             echo "EVIDENCE=$GITHUB_WORKSPACE/evidence"
           } | tee evidence/plan.txt >> "$GITHUB_ENV"
-          { date -u +%FT%TZ; nproc; free -h; df -h / "$BUILD_ROOT"; } | tee evidence/resources-before.txt
+          { date -u +%FT%TZ; nproc; free -h; findmnt -T "$BUILD_ROOT"; df -h / "$BUILD_ROOT"; } | tee evidence/resources-before.txt
 
       - name: Verify staged aarch64 host tools
         working-directory: ${{ env.SRC }}
