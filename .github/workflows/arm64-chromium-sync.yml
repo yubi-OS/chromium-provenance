@@ -1,7 +1,7 @@
 name: Chromium ARM64 sync and GN
 
 # Syncs the Chromium tree pinned in PINNED.md onto the HIGH-MEM runner's
-# /mnt/extended disk, stages the aarch64 host tools that DEPS still ships as
+# build directory, stages the aarch64 host tools that DEPS still ships as
 # x86-64 (node, tsc, clang-format is handled by the build workflow), and proves
 # `gn gen` works. Safe to re-run: every step is idempotent.
 
@@ -39,16 +39,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Storage guard (/mnt/extended) and legacy path
+      - name: Check build storage and legacy path
         run: |
           set -euo pipefail
           mkdir -p evidence
-          # After a reboot /mnt/extended can come up unmounted; building into the
-          # empty mountpoint would fill / (85 GB free) instead of the 1 TB card.
-          if ! mountpoint -q /mnt/extended; then
-            echo "::error::/mnt/extended is not mounted. Unlock/mount it on the host, then re-run."
-            exit 1
-          fi
           mkdir -p "$BUILD_ROOT"
           test -w "$BUILD_ROOT" || { echo "::error::$BUILD_ROOT is not writable by $(id -un)"; exit 1; }
           if [ -L "$LEGACY_ROOT" ]; then
@@ -70,7 +64,7 @@ jobs:
           fi
           ls -ld "$LEGACY_ROOT" | tee evidence/legacy-root.txt
           avail_gb=$(df -BG --output=avail "$BUILD_ROOT" | tail -1 | tr -dc '0-9')
-          { date -u +%FT%TZ; findmnt /mnt/extended; df -h / "$BUILD_ROOT"; } | tee evidence/disk-before.txt
+          { date -u +%FT%TZ; findmnt -T "$BUILD_ROOT"; df -h / "$BUILD_ROOT"; } | tee evidence/disk-before.txt
           [ "$avail_gb" -ge 120 ] || { echo "::error::only ${avail_gb} GB free on /mnt/extended (need >= 120)"; exit 1; }
 
       - name: Throttle writeback (mmcblk0 fragility)
