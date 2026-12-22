@@ -7,6 +7,11 @@ name: Chromium ARM64 sync and GN
 
 on:
   workflow_dispatch:
+    inputs:
+      resume_ubuntu:
+        description: 'Require the existing pinned checkout on the ubuntu runner'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -38,6 +43,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Verify resume target before host writes
+        if: inputs.resume_ubuntu
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+        run: |
+          set -euo pipefail
+          [ "$ACTUAL_RUNNER" = ubuntu ] || { echo '::error::Resume requires runner ubuntu'; exit 1; }
+          sha=$(sed -nE 's/^\| Chromium commit \| `([0-9a-f]{40})` \|.*/\1/p' PINNED.md)
+          test -d "$BUILD_ROOT/src/.git"
+          [ "$(git -C "$BUILD_ROOT/src" rev-parse --verify HEAD)" = "$sha" ] \
+            || { echo '::error::Existing checkout is not at the pinned commit; left untouched'; exit 1; }
+          git -C "$BUILD_ROOT/src" cat-file -e "$sha:DEPS"
 
       - name: Check build storage and legacy path
         run: |
@@ -181,8 +199,9 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$BUILD_ROOT/depot_tools:$PATH"
-          nice -n 19 ionice -c3 gclient sync --nohooks --no-history --jobs 4 2>&1 \
-            | tee "$GITHUB_WORKSPACE/evidence/sync.log" | tail -40
+          echo "Starting dependency sync with one worker at $(date -u +%FT%TZ)"
+          PYTHONUNBUFFERED=1 nice -n 19 ionice -c3 gclient sync --nohooks --no-history --jobs 1 2>&1 \
+            | tee "$GITHUB_WORKSPACE/evidence/sync.log"
           git -C src rev-parse HEAD | grep -q "^$PINNED_SHA\$" \
             || { echo "::error::gclient moved src off $PINNED_SHA"; exit 1; }
           { date -u +%FT%TZ; nproc; free -h; df -h "$BUILD_ROOT"; } | tee "$GITHUB_WORKSPACE/evidence/resources-after-sync.txt"
