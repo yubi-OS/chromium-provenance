@@ -18,6 +18,7 @@ on:
           - host-tools
           - host-package-plan
           - native-toolchain-plan
+          - native-bootstrap-package-plan
 
 permissions:
   contents: read
@@ -107,7 +108,7 @@ jobs:
             printf '%s boot=%s stage=native-toolchain-plan-complete\n' "$(date -u +%FT%TZ)" "$boot"
             exit 0
           fi
-          if [ "$MANIFEST_SCOPE" = host-package-plan ]; then
+          if [ "$MANIFEST_SCOPE" = host-package-plan ] || [ "$MANIFEST_SCOPE" = native-bootstrap-package-plan ]; then
             test "$(dpkg --print-architecture)" = arm64
             for dir in / /usr/bin /var/lib/dpkg /var/cache/apt /tmp; do
               mount=$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$dir")
@@ -116,6 +117,12 @@ jobs:
             export LC_ALL=C
             apt_opts=(-o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=)
             need=(nodejs ninja-build gperf)
+            if [ "$MANIFEST_SCOPE" = native-bootstrap-package-plan ]; then
+              # Native first-stage compilers, build tools, and common LLVM/Rust headers.
+              # Simulation only: no update, install, removal, or package cache writes.
+              need=(build-essential cmake clang llvm pkg-config zlib1g-dev libssl-dev)
+            fi
+            printf 'stage=host-package-scope scope=%s\n' "$MANIFEST_SCOPE"
             for package in "${need[@]}"; do
               timeout 10s apt-cache "${apt_opts[@]}" policy "$package" | awk -v name="$package" '$1 == "Candidate:" { printf "stage=host-package-candidate name=%s version=%s\n",name,$2 }'
             done
