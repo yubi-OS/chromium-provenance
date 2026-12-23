@@ -11,6 +11,7 @@ on:
         options:
           - graphics-small
           - core-small
+          - ots-diagnostic
 
 permissions:
   contents: read
@@ -58,7 +59,9 @@ jobs:
           export DEPOT_TOOLS_METRICS=0 DEPOT_TOOLS_COLLECT_METRICS=0
           boot=$(cat /proc/sys/kernel/random/boot_id)
           printf '%s boot=%s stage=dependency-recovery-preflight\n' "$(date -u +%FT%TZ)" "$boot"
-          timeout --kill-after=5s 105s nice -n 19 ionice -c3 python3 -I -B - "$root" <<'PY'
+          rc=0
+          timeout --kill-after=5s 105s nice -n 19 ionice -c3 python3 -I -B - "$root" <<'PY' || rc=$?
+          import json
           import os
           from pathlib import Path, PurePosixPath
           import re
@@ -73,6 +76,7 @@ jobs:
           base_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOATIME
           batches = {
               "core-small": ("src/third_party/farmhash/src", "src/third_party/readability/src"),
+              "ots-diagnostic": ("src/third_party/ots/src",),
               "graphics-small": ("src/third_party/libva-fake-driver/src",
                                  "src/third_party/wayland-protocols/src",
                                  "src/third_party/ots/src"),
@@ -221,6 +225,7 @@ jobs:
                           return subprocess.run(
                               ["git", "-C", str(staging), "-c", "gc.auto=0", "-c", "core.hooksPath=/dev/null",
                                "-c", "http.followRedirects=false", "-c", "fetch.unpackLimit=1",
+                       "-c", "pack.threads=1",
                                "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=15", *args],
                               env=env, check=True, text=True, stdout=subprocess.PIPE,
                               timeout=timeout, preexec_fn=low_limits,
@@ -228,7 +233,29 @@ jobs:
                       git("init", "-q", "--template=")
                       git("remote", "add", "origin", remote)
                       print(f"stage=dependency-fetch-start pin={pin}", flush=True)
-                      git("fetch", "--progress", "--no-tags", "--depth=1", "origin", pin, timeout=30)
+                      trace = td / "fetch-trace.json"
+                      if batch_name == "ots-diagnostic":
+                          env["GIT_TRACE2_EVENT"] = str(trace)
+                      try:
+                          git("fetch", "--progress", "--no-tags", "--depth=1", "origin", pin, timeout=30)
+                      finally:
+                          env.pop("GIT_TRACE2_EVENT", None)
+                          if trace.is_file() and trace.stat().st_size <= 262144:
+                              active = set()
+                              for line in trace.read_text().splitlines():
+                                  try:
+                                      event = json.loads(line)
+                                  except ValueError:
+                                      continue
+                                  key = (event.get("sid"), event.get("child_id"))
+                                  if event.get("event") == "child_start" and any(
+                                          arg.endswith("index-pack") for arg in event.get("argv", [])):
+                                      active.add(key)
+                                  if event.get("event") == "child_exit" and key in active:
+                                      print(f"stage=index-pack-result code={event.get('code')}", flush=True)
+                              sizes = [f.stat().st_size for f in (staging / ".git/objects/pack").glob("tmp_pack_*")]
+                              if sizes:
+                                  print(f"stage=index-pack-temp max_bytes={max(sizes)}", flush=True)
                       if git("rev-parse", "--verify", "FETCH_HEAD^{commit}") != pin:
                           raise SystemExit("Fetched dependency pin mismatch")
                       manifest = git("ls-tree", "-r", "-l", "-z", pin)
@@ -308,4 +335,5 @@ jobs:
           PY
           test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
           test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
-          printf '%s boot=%s stage=dependency-recovery-complete\n' "$(date -u +%FT%TZ)" "$boot"
+          printf '%s boot=%s stage=dependency-recovery-complete program_rc=%s\n' "$(date -u +%FT%TZ)" "$boot" "$rc"
+          exit "$rc"
