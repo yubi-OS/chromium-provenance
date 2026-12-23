@@ -12,6 +12,9 @@ on:
           - root
           - angle
           - openscreen
+          - dawn
+          - devtools
+          - webpagereplay
           - host-tools
           - host-package-plan
           - native-toolchain-plan
@@ -195,6 +198,9 @@ jobs:
             root) CHILD_REL=; CHILD_PIN=; CHILD_DEPS= ;;
             angle) CHILD_REL=src/third_party/angle; CHILD_PIN=a7c669049dfa4981aa817c3132148d7e765645e2; CHILD_DEPS=ba604f6dcb9287041e3daaf689d7a24879062f41 ;;
             openscreen) CHILD_REL=src/third_party/openscreen/src; CHILD_PIN=f054d85ef869fc3bb267a11abe36f038b6cd8e5c; CHILD_DEPS=31b2b67e2ffab0c22bdf25f860b163c97a914200 ;;
+            dawn) CHILD_REL=src/third_party/dawn; CHILD_PIN=0538bada48babf48af3401c0a34706536fd46a3d; CHILD_DEPS=e7c87600bed74a02c153e1fbc0d430fe9386fb92 ;;
+            devtools) CHILD_REL=src/third_party/devtools-frontend/src; CHILD_PIN=40da9a2f224cd64c35cc55d804891e70885339ba; CHILD_DEPS=bf0100b16ec729bcbfb4697dbaf2def6462a99fd ;;
+            webpagereplay) CHILD_REL=src/third_party/webpagereplay; CHILD_PIN=c97b499f01fe51a4f702f8bf09abdab4a020cf5f; CHILD_DEPS=4c14ff04caaa310147a5fc855809f6aba347f9b1 ;;
             *) exit 1 ;;
           esac
           export CHILD_REL CHILD_PIN
