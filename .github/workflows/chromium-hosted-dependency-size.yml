@@ -18,36 +18,30 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - dependency: docs-website
-            remote: https://chromium.googlesource.com/website.git
-            pin: d8303f620f61ba5c155466d46501d1c3e096c699
-          - dependency: wasm-corpus
-            remote: https://chromium.googlesource.com/v8/fuzzer_wasm_corpus.git
-            pin: 1df5e50a45db9518a56ebb42cb020a94a090258b
-          - dependency: catapult
-            remote: https://chromium.googlesource.com/catapult.git
-            pin: 41561ed5d95bf57917114f37e1523b33c4e031f1
-          - dependency: chromium-depot-tools
-            remote: https://chromium.googlesource.com/chromium/tools/depot_tools.git
-            pin: c4cdaeebba9b9ed92d041997317ffdbd042158ac
-          - dependency: hunspell-dictionaries
-            remote: https://chromium.googlesource.com/chromium/deps/hunspell_dictionaries.git
-            pin: 00f6e69c905b30fdf701cdcef6a517582d7e0028
-          - dependency: webgl
-            remote: https://chromium.googlesource.com/external/khronosgroup/webgl.git
-            pin: 714857a28445e8f5d8d6ae1c78498578009534d8
-          - dependency: webgpu-cts
-            remote: https://chromium.googlesource.com/external/github.com/gpuweb/cts.git
-            pin: d116bcccd1833369fa3715a6df503c0dd9b0d7fa
-          - dependency: openscreen-buildtools
-            remote: https://chromium.googlesource.com/chromium/src/buildtools
-            pin: 4277578aa9c45906e51ad33cac1a5a7ad5288010
-          - dependency: openscreen-simple-dns
-            remote: https://chromium.googlesource.com/external/github.com/balliegojr/simple-dns.git
-            pin: 5c7ec98798d7c9f7d76df7aa3bbe754913ff5159
-          - dependency: openscreen-tinycbor
-            remote: https://chromium.googlesource.com/external/github.com/intel/tinycbor.git
-            pin: 0cb8ba93637a18e4497e85a3f5c681ee7dba38f4
+          - dependency: jetstream-main
+            remote: https://chromium.googlesource.com/external/github.com/WebKit/JetStream.git
+            pin: 5fb9b4915f47792e6368d54d79ba3ba85e5600cc
+          - dependency: jetstream-v2-2
+            remote: https://chromium.googlesource.com/external/github.com/WebKit/JetStream.git
+            pin: 2145cedef4ca2777b792cb0059d3400ee2a6153c
+          - dependency: jetstream-v3-0
+            remote: https://chromium.googlesource.com/external/github.com/WebKit/JetStream.git
+            pin: 06785cf861ac44855f168cbbe829278c2802e6de
+          - dependency: speedometer-main
+            remote: https://chromium.googlesource.com/external/github.com/WebKit/Speedometer.git
+            pin: f866d2b077038bc85bea5edb7bff8e05cadef0b2
+          - dependency: speedometer-v2-0
+            remote: https://chromium.googlesource.com/external/github.com/WebKit/Speedometer.git
+            pin: 732af0dfe867f8815e662ac637357e55f285dbbb
+          - dependency: speedometer-v2-1
+            remote: https://chromium.googlesource.com/external/github.com/WebKit/Speedometer.git
+            pin: 8bf7946e39e47c875c00767177197aea5727e84a
+          - dependency: speedometer-v3-0
+            remote: https://chromium.googlesource.com/external/github.com/WebKit/Speedometer.git
+            pin: 8d67f28d0281ac4330f283495b7f48286654ad7d
+          - dependency: speedometer-v3-1
+            remote: https://chromium.googlesource.com/external/github.com/WebKit/Speedometer.git
+            pin: 1386415be8fef2f6b6bbdbe1828872471c5d802a
     steps:
       - name: Measure the exact pinned pack and tree without checkout
         shell: bash
