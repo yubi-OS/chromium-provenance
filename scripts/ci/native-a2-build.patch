@@ -1,0 +1,264 @@
+--- a/build.py
++++ b/build.py
+@@ -23,6 +23,10 @@
+ import atexit
+ import datetime
+ import glob
++import hashlib
++import json
++import ctypes
++from pathlib import Path
+ import io
+ import multiprocessing
+ import os
+@@ -149,6 +153,11 @@
+   True, exit on failure.  If setenv is True, runs the command in a
+   shell with the msvc tools for x64 architecture."""
+ 
++  A2Health()
++  if command and command[0] == 'ninja':
++    command = ['/usr/bin/ninja', '-j2'] + command[1:]
++  elif command and command[0] == 'cmake':
++    command = ['/usr/bin/cmake'] + command[1:]
+   if setenv and sys.platform == 'win32':
+     command = [
+       os.path.join(CHROMIUM_DIR, 'tools', 'win', 'setenv.bat'),
+@@ -615,11 +624,13 @@
+   #   gs://chromium-browser-clang/tools
+ 
+   dirs = GetLibXml2Dirs()
+-  if os.path.exists(dirs.src_dir):
+-    RmTree(dirs.src_dir)
+-  zip_name = LIBXML2_VERSION + '.tar.gz'
+-  DownloadAndUnpack(CDS_URL + '/tools/' + zip_name, dirs.unzip_dir)
+-  os.mkdir(dirs.build_dir)
++  receipt = Path(dirs.src_dir) / '.antimony-archive-receipt.json'
++  if receipt.is_symlink() or not receipt.is_file() or receipt.stat().st_size > 8192:
++    raise RuntimeError('Missing verified libxml2 source receipt')
++  evidence = json.loads(receipt.read_text())
++  if evidence.get('profile') != 'libxml2' or evidence.get('sha256') != '98bfa7a9a5e2a75638422050740448ee9f02bf4dc2075c9822d7747d5ff9e617' or evidence.get('files') != 4666:
++    raise RuntimeError('Libxml2 source receipt differs')
++  A2OwnerDir(dirs.build_dir, Path(dirs.src_dir), Path(dirs.install_dir), 'libxml2')
+   os.chdir(dirs.build_dir)
+ 
+   # Disable everything except WITH_TREE and WITH_OUTPUT, both needed by LLVM's
+@@ -628,7 +639,7 @@
+   cmake_args = GetThirdPartyCMakeArgs(
+     cc, cxx, cmake_sysroot, mac_deployment_target
+   ) + [
+-    '-DCMAKE_INSTALL_PREFIX=install',
++    '-DCMAKE_INSTALL_PREFIX=' + dirs.install_dir,
+     '-DBUILD_SHARED_LIBS=OFF',
+     '-DLIBXML2_WITH_C14N=OFF',
+     '-DLIBXML2_WITH_CATALOG=OFF',
+@@ -668,7 +679,12 @@
+   ]
+ 
+   RunCommand(['cmake', '-GNinja'] + cmake_args + ['..'], setenv=True)
+-  RunCommand(['ninja', 'install'], setenv=True)
++  if os.path.lexists(dirs.install_dir):
++    owner = Path(dirs.install_dir) / A2_OWNER
++    if owner.is_symlink() or not owner.is_file() or owner.stat().st_size > 8192 or json.loads(owner.read_text()) != {'plan':A2_PLAN,'dest':dirs.install_dir} or not (Path(dirs.install_dir)/'lib/libxml2.a').is_file():
++      raise RuntimeError('Unexpected existing libxml2 install preserved')
++  else:
++    A2Install(dirs.install_dir, verify_library=True)
+ 
+   if sys.platform == 'win32':
+     libxml2_lib = os.path.join(dirs.lib_dir, 'libxml2s.lib')
+@@ -960,6 +976,127 @@
+       )
+ 
+ 
++# This isolated derivative is used only for the guarded A2 host LLVM build.
++A2_INTERMEDIATE = Path(THIRD_PARTY_DIR) / 'rust-toolchain-intermediate'
++A2_OWNER = '.antimony-a2-owner.json'
++A2_ROOT = Path(CHROMIUM_DIR)
++A2_PLAN = os.environ.get('ANTIMONY_NATIVE_A2_PLAN', '')
++
++
++def A2Health():
++  boot = os.environ.get('ANTIMONY_NATIVE_A2_BOOT', '')
++  if not boot or Path('/proc/sys/kernel/random/boot_id').read_text().strip() != boot or Path('/sys/fs/ext4/mmcblk0p1/errors_count').read_text().strip() != '0':
++    raise RuntimeError('Native A2 host boot or filesystem health changed')
++
++
++def A2OwnerDir(path, source, prefix, lane):
++  path = Path(path)
++  parent = path.parent
++  if parent.resolve() != parent or parent.stat().st_uid != os.getuid() or parent.stat().st_dev != A2_ROOT.stat().st_dev:
++    raise RuntimeError('Unsafe A2 generated directory parent')
++  if not re.fullmatch('[0-9a-f]{64}', A2_PLAN):
++    raise RuntimeError('Missing exact A2 plan digest')
++  wanted = {'plan': A2_PLAN, 'lane': lane, 'path': str(path), 'source': str(source), 'prefix': str(prefix)}
++  owner = path / A2_OWNER
++  if not os.path.lexists(path):
++    path.mkdir(mode=0o700)
++    with owner.open('x') as f:
++      json.dump(wanted, f, sort_keys=True)
++      f.flush()
++      os.fsync(f.fileno())
++  if path.resolve() != path or not path.is_dir() or path.stat().st_uid != os.getuid() or path.stat().st_dev != parent.stat().st_dev:
++    raise RuntimeError('Unexpected A2 generated directory')
++  if owner.is_symlink() or not owner.is_file() or owner.stat().st_size > 8192 or json.loads(owner.read_text()) != wanted:
++    raise RuntimeError('Existing unexpected A2 output preserved')
++  cache = path / 'CMakeCache.txt'
++  if os.path.lexists(cache):
++    if cache.is_symlink() or not cache.is_file() or cache.stat().st_size > 8*1024**2:
++      raise RuntimeError('Unexpected CMake cache preserved')
++    actual = dict()
++    for line in cache.read_text().splitlines():
++      if '=' in line and ':' in line.split('=', 1)[0]:
++        label, val = line.split('=',1)
++        actual[label.split(':',1)[0]] = val
++    expected = {'CMAKE_HOME_DIRECTORY': str(source), 'CMAKE_INSTALL_PREFIX': str(prefix),
++                'CMAKE_C_COMPILER': '/usr/bin/clang', 'CMAKE_CXX_COMPILER': '/usr/bin/clang++'}
++    if any(actual.get(k) != v for k,v in expected.items()):
++      raise RuntimeError('Existing CMake config differs; preserving')
++  A2Health()
++
++
++def A2ValidateArgs(args):
++  if sys.platform != 'linux' or platform.machine() != 'aarch64':
++    raise RuntimeError('Guarded A2 is Linux ARM64 only')
++  root = Path(CHROMIUM_DIR)
++  if root.resolve() != root or root != Path('/srv/chromium-ci/chromium-build/src'):
++    raise RuntimeError('Wrong A2 source root')
++  if (not (args.skip_checkout and args.use_system_cmake and args.no_tools and args.no_runtimes and args.disable_asserts and args.pic and args.preserve_gcs_signature)
++      or args.host_cc != '/usr/bin/clang' or args.host_cxx != '/usr/bin/clang++'
++      or args.with_android or args.with_fuchsia or args.with_ml_inliner_model or args.with_zstd
++      or args.bootstrap or args.pgo or args.thinlto or args.bolt or args.llvm_force_head_revision
++      or args.run_tests or args.skip_build or args.with_compiler_wrapper or args.extra_tools or args.tf_path
++      or args.build_dir != str(A2_INTERMEDIATE / 'llvm-host-build')
++      or args.install_dir != str(A2_INTERMEDIATE / 'llvm-host-install')):
++    raise RuntimeError('A2 flags differ from reviewed native host invocation')
++  if os.path.lexists(args.install_dir):
++    raise RuntimeError('Existing native LLVM install preserved')
++  A2Health()
++
++
++def A2WriteStamp(value, path):
++  path = Path(path)
++  if path.parent.resolve() != path.parent or path.parent.stat().st_uid != os.getuid():
++    raise RuntimeError('Unexpected stamp parent')
++  data = value + '\n'
++  if os.path.lexists(path):
++    if path.is_symlink() or not path.is_file() or path.stat().st_size > 8192 or path.read_text() != data:
++      raise RuntimeError('Existing stamp differs; preserving')
++  else:
++    with path.open('x') as f:
++      f.write(data)
++      f.flush()
++      os.fsync(f.fileno())
++
++
++def A2Install(dest, verify_library=False):
++  dest = Path(dest)
++  if os.path.lexists(dest):
++    raise RuntimeError('Existing install preserved')
++  # Use a new private staging root on the same filesystem. Never overwrite an
++  # interrupted install; a subsequent attempt uses a different root.
++  staging = Path(tempfile.mkdtemp(prefix='.antimony-a2-install-', dir=dest.parent))
++  env = os.environ.copy()
++  env['DESTDIR'] = str(staging)
++  RunCommand(['ninja', 'install'], setenv=True, env=env)
++  placed = staging / str(dest).lstrip('/')
++  if not placed.is_dir() or placed.resolve() != placed:
++    raise RuntimeError('Missing isolated install prefix')
++  if verify_library:
++    if not (placed / 'lib/libxml2.a').is_file() or not (placed / 'include/libxml2/libxml/parser.h').is_file():
++      raise RuntimeError('Missing libxml2 native products')
++  else:
++    for name in ('llvm-config','clang'):
++      probe = placed / 'bin' / name
++      if not probe.is_file() or not os.access(probe, os.X_OK) or not probe.resolve().is_relative_to(placed):
++        raise RuntimeError('Missing native LLVM executable')
++      with probe.open('rb') as f:
++        h=f.read(20)
++      if len(h)!=20 or h[:6]!=b'\x7fELF\x02\x01' or int.from_bytes(h[18:20],'little')!=183:
++        raise RuntimeError('Native LLVM executable is not ARM64')
++    version=subprocess.check_output([str(placed/'bin/llvm-config'),'--version'],text=True,timeout=10).strip()
++    if not version.startswith('24.'):
++      raise RuntimeError('Unexpected LLVM major '+version)
++  with (placed / A2_OWNER).open('x') as f:
++    json.dump({'plan': A2_PLAN,'dest':str(dest)},f,sort_keys=True)
++    f.flush()
++    os.fsync(f.fileno())
++  A2Health()
++  if ctypes.CDLL(None,use_errno=True).renameat2(-100,os.fsencode(placed),-100,os.fsencode(dest),1)!=0:
++    err=ctypes.get_errno()
++    raise OSError(err,os.strerror(err))
++  print('stage=native-a2-install-placed path='+str(dest),flush=True)
++
++
+ def main():
+   timer = Timer()
+   atexit.register(Timer.dump, timer)
+@@ -1099,6 +1236,7 @@
+   )
+ 
+   args = parser.parse_args()
++  A2ValidateArgs(args)
+ 
+   global \
+     CLANG_REVISION, \
+@@ -1189,14 +1327,7 @@
+     PACKAGE_VERSION = '%s-0' % CLANG_REVISION
+ 
+   print('Locally building clang %s...' % PACKAGE_VERSION)
+-  WriteStampFile(
+-    '', STAMP_FILE, preserve_hash_files=args.preserve_gcs_signature
+-  )
+-  WriteStampFile(
+-    '',
+-    FORCE_HEAD_REVISION_FILE,
+-    preserve_hash_files=args.preserve_gcs_signature,
+-  )
++  # Guarded A2 does not clear existing stamps before a successful build.
+ 
+   if not args.use_system_cmake:
+     AddCMakeToPath()
+@@ -1424,9 +1555,7 @@
+   if lit_excludes:
+     test_env['LIT_FILTER_OUT'] = '|'.join(lit_excludes)
+ 
+-  crash_diagnostics_dir = os.path.join(
+-    CHROMIUM_DIR, 'out', 'clang-crashreports'
+-  )
++  crash_diagnostics_dir = os.path.join(LLVM_BUILD_DIR, 'clang-crashreports')
+   cflags.append('-fcrash-diagnostics-dir=' + crash_diagnostics_dir)
+   cxxflags.append('-fcrash-diagnostics-dir=' + crash_diagnostics_dir)
+ 
+@@ -1990,12 +2119,7 @@
+   if not args.bootstrap:
+     cmake_args.extend(compiler_wrapper_cmake_args)
+ 
+-  if args.install_dir and os.path.exists(args.install_dir):
+-    RmTree(args.install_dir)
+-
+-  if os.path.exists(LLVM_BUILD_DIR):
+-    RmTree(LLVM_BUILD_DIR)
+-  EnsureDirExists(LLVM_BUILD_DIR)
++  A2OwnerDir(LLVM_BUILD_DIR, Path(LLVM_DIR)/'llvm', Path(args.install_dir), 'llvm')
+   os.chdir(LLVM_BUILD_DIR)
+   with timer.time('cmake'):
+     RunCommand(
+@@ -2126,16 +2250,10 @@
+       )
+   if args.install_dir:
+     with timer.time('install'):
+-      RunCommand(['ninja', 'install'], setenv=True)
++      A2Install(args.install_dir)
+ 
+-  WriteStampFile(
+-    PACKAGE_VERSION, STAMP_FILE, preserve_hash_files=args.preserve_gcs_signature
+-  )
+-  WriteStampFile(
+-    PACKAGE_VERSION,
+-    FORCE_HEAD_REVISION_FILE,
+-    preserve_hash_files=args.preserve_gcs_signature,
+-  )
++  A2WriteStamp(PACKAGE_VERSION, STAMP_FILE)
++  A2WriteStamp(PACKAGE_VERSION, FORCE_HEAD_REVISION_FILE)
+ 
+   print('Clang build was successful.')
+ 
