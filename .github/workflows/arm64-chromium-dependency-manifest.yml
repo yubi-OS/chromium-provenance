@@ -21,7 +21,7 @@ jobs:
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 3
     steps:
-      - name: Resolve exact Git, package, and recursive DEPS metadata without syncing
+      - name: Resolve exact Git origins and recursive DEPS metadata without syncing
         shell: bash
         env:
           ACTUAL_RUNNER: ${{ runner.name }}
@@ -119,24 +119,19 @@ jobs:
                       seen.add(path)
                       print(f"stage=manifest-git path={path} pin={pin} source={url}", flush=True)
                       counts["git"] += 1
-                  elif isinstance(dep, gclient.CipdDependency):
-                      counts["cipd"] += 1
-                  elif isinstance(dep, gclient.GcsDependency):
-                      counts["gcs"] += 1
                   else:
                       counts["other"] += 1
               if not 1 <= counts["git"] + counts["git_review"] <= 192:
                   raise RuntimeError("Malformed Git plan")
               print(f"stage=manifest-complete direct_git={counts['git']} review={counts['git_review']} "
-                    f"cipd_objects={counts['cipd']} gcs_objects={counts['gcs']} "
+                    "cipd_objects=not_evaluated gcs_objects=not_evaluated "
                     f"other_objects={counts['other']} recursive={len(recursive)}", flush=True)
               return 0
 
           gclient.GitDependency.CreateSCM = no_scm
-          gclient.CipdDependency.CreateSCM = no_scm
-          gclient.GcsDependency.CreateSCM = no_scm
           gclient.GClient.RunOnDeps = collect
-          rc = gclient.CMDsync(gclient.OptionParser(), ["--nohooks", "--noprehooks", "--no-history", "--jobs", "1"])
+          rc = gclient.CMDsync(gclient.OptionParser(), ["--nohooks", "--noprehooks", "--no-history", "--jobs", "1",
+                                                       "--ignore-dep-type", "cipd", "--ignore-dep-type", "gcs"])
           if rc != 0:
               raise SystemExit("Pinned DEPS manifest did not complete")
           PY
