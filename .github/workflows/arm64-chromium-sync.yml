@@ -8,6 +8,10 @@ name: Chromium ARM64 sync and GN
 on:
   workflow_dispatch:
     inputs:
+      eval_deps:
+        description: 'Evaluate pinned DEPS with system Python only; no CIPD or checkout'
+        type: boolean
+        default: false
       diagnostics_only:
         description: 'Read startup inputs only; no wrapper execution or dependency sync'
         type: boolean
@@ -41,7 +45,7 @@ env:
 
 jobs:
   startup-diagnostics:
-    if: github.ref == 'refs/heads/main' && inputs.diagnostics_only
+    if: github.ref == 'refs/heads/main' && (inputs.diagnostics_only || inputs.eval_deps)
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 3
     steps:
@@ -87,8 +91,61 @@ jobs:
             | head -15 || true
           printf '%s stage=static-inputs-complete\n' "$(date -u +%FT%TZ)"
 
+      - name: Evaluate one pinned DEPS variable without the launcher
+        if: inputs.eval_deps
+        shell: bash
+        env:
+          DEPOT_TOOLS_COLLECT_METRICS: '0'
+        run: |
+          set -euo pipefail
+          depot="$BUILD_ROOT/depot_tools"
+          parser="$depot/gclient_eval.py"
+          test -f "$parser" && test ! -L "$parser" || exit 1
+          [ "$(git hash-object --no-filters -- "$parser")" = 52ab4cf9610c9739c2f25a257dea3677c0213d83 ] || {
+            echo '::error::The installed evaluator differs from the reviewed blob'
+            exit 1
+          }
+          printf '%s boot=%s stage=system-python-deps-start\n' "$(date -u +%FT%TZ)" "$(cat /proc/sys/kernel/random/boot_id)"
+          timeout --kill-after=5s 60s python3 -I -B - "$BUILD_ROOT" <<'PY'
+          import os
+          import pathlib
+          import sys
+
+          root = pathlib.Path(sys.argv[1])
+          with (root / ".gclient").open("rt", encoding="utf-8") as f:
+              config_text = f.read(262145)
+          with (root / "src/DEPS").open("rt", encoding="utf-8") as f:
+              deps_text = f.read(262145)
+          if max(len(config_text), len(deps_text)) > 262144:
+              raise SystemExit("Input exceeds diagnostic bound")
+
+          # Constrain this known Python evaluator; this is not a general sandbox.
+          def read_only(event, args):
+              if event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+                  raise PermissionError("Diagnostic disallows write opens")
+              if event.startswith(("socket.", "subprocess.", "os.exec", "os.spawn")):
+                  raise PermissionError("Diagnostic disallows networking and subprocesses")
+              if event in {"os.system", "os.remove", "os.rename", "os.mkdir", "os.rmdir", "os.symlink", "os.link", "os.chmod", "os.chown", "os.utime", "os.truncate"}:
+                  raise PermissionError("Diagnostic disallows filesystem changes")
+
+          sys.addaudithook(read_only)
+          sys.path.insert(0, str(root / "depot_tools"))
+          import gclient_eval
+
+          config = gclient_eval.ParseLocalConfig(config_text, ".gclient")
+          solutions = config["solutions"]
+          if len(solutions) != 1 or solutions[0]["name"] != "src" or solutions[0]["managed"] is not False:
+              raise SystemExit("Unexpected local gclient layout")
+          print("Pinned gclient config evaluated", flush=True)
+          deps = gclient_eval.Parse(deps_text, "src/DEPS")
+          if gclient_eval.GetVar(deps, "chromium_git") != "https://chromium.googlesource.com":
+              raise SystemExit("Unexpected chromium_git value")
+          print("Pinned DEPS variable matched expected value", flush=True)
+          PY
+          printf '%s stage=system-python-deps-complete\n' "$(date -u +%FT%TZ)"
+
   setup-probe:
-    if: github.ref == 'refs/heads/main' && inputs.setup_only && !inputs.diagnostics_only
+    if: github.ref == 'refs/heads/main' && inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 5
     steps:
@@ -105,7 +162,7 @@ jobs:
           printf 'Runner %s passed job initialization. No checkout or sync was run.\n' "$ACTUAL_RUNNER"
 
   sync-and-gn:
-    if: github.ref == 'refs/heads/main' && !inputs.setup_only && !inputs.diagnostics_only
+    if: github.ref == 'refs/heads/main' && !inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 600
     defaults:
