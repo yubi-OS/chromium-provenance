@@ -375,7 +375,8 @@ jobs:
                           return subprocess.run(
                               ["git", "-C", str(directory or staging), "-c", "gc.auto=0", "-c", "core.hooksPath=/dev/null",
                                "-c", "http.followRedirects=false", "-c", "fetch.unpackLimit=1",
-                       "-c", "pack.threads=1",
+                       "-c", "pack.threads=1", "-c", "core.preloadIndex=false",
+                       "-c", "index.threads=1", "-c", "checkout.workers=1",
                                "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=15", *args],
                               env=env, check=True, text=True, stdout=subprocess.PIPE,
                               timeout=timeout, preexec_fn=lambda: low_limits(write_limit or checkout_limit),
