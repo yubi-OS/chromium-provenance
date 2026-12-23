@@ -8,6 +8,10 @@ name: Chromium ARM64 sync and GN
 on:
   workflow_dispatch:
     inputs:
+      git_probe:
+        description: 'Fetch one small pinned dependency into tmpfs only'
+        type: boolean
+        default: false
       eval_deps:
         description: 'Evaluate pinned DEPS with system Python only; no CIPD or checkout'
         type: boolean
@@ -44,8 +48,39 @@ env:
   TSC_ARM64_SHA512: Qh4eU4/y3yDjnfjjyPYihMj5/ODIlmt+Bzu17OI+fiSRDW57QmU5SiN63exPRNJPKUzcc1INa1NXdrJ+MqHjUQ==
 
 jobs:
+  bounded-git-probe:
+    if: github.ref == 'refs/heads/main' && inputs.git_probe
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 3
+    steps:
+      - name: Fetch pinned cpu_features without touching the Chromium checkout
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          [ "$ACTUAL_RUNNER" = ubuntu ] || { echo '::error::Git probe requires runner ubuntu'; exit 1; }
+          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+          [ "$(df -Pm /dev/shm | awk 'NR==2 {print $4}')" -ge 512 ]
+          umask 077
+          scratch=$(mktemp -d /dev/shm/chromium-cpu-features-probe.XXXXXXXX)
+          trap 'rm -rf -- "$scratch"' EXIT
+          ulimit -f 32768
+          dep=https://chromium.googlesource.com/external/github.com/google/cpu_features.git
+          rev=81d13c49649f0714dd41fb56bb246398b6584085
+          printf '%s stage=git-init boot=%s\n' "$(date -u +%FT%TZ)" "$(cat /proc/sys/kernel/random/boot_id)"
+          git -C "$scratch" init -q --bare --template=
+          printf '%s stage=git-fetch-start pinned=%s\n' "$(date -u +%FT%TZ)" "$rev"
+          timeout --kill-after=5s 60s nice -n 19 ionice -c3 git -C "$scratch" -c gc.auto=0 -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=20 fetch --progress --no-tags --depth=1 "$dep" "$rev"
+          actual=$(git -C "$scratch" rev-parse --verify 'FETCH_HEAD^{commit}')
+          [ "$actual" = "$rev" ]
+          printf '%s stage=git-fetch-complete pinned=%s boot=%s\n' "$(date -u +%FT%TZ)" "$actual" "$(cat /proc/sys/kernel/random/boot_id)"
+
   startup-diagnostics:
-    if: github.ref == 'refs/heads/main' && (inputs.diagnostics_only || inputs.eval_deps)
+    if: github.ref == 'refs/heads/main' && (inputs.diagnostics_only || inputs.eval_deps) && !inputs.git_probe
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 3
     steps:
@@ -148,7 +183,7 @@ jobs:
           printf '%s stage=system-python-deps-complete\n' "$(date -u +%FT%TZ)"
 
   setup-probe:
-    if: github.ref == 'refs/heads/main' && inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps
+    if: github.ref == 'refs/heads/main' && inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.git_probe
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 5
     steps:
@@ -165,7 +200,7 @@ jobs:
           printf 'Runner %s passed job initialization. No checkout or sync was run.\n' "$ACTUAL_RUNNER"
 
   sync-and-gn:
-    if: github.ref == 'refs/heads/main' && !inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps
+    if: github.ref == 'refs/heads/main' && !inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.git_probe
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 600
     defaults:
