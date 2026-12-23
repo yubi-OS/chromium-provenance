@@ -32,10 +32,27 @@ SPLIT_FINAL = False
 OBJECT = re.compile(b"[0-9a-f]{40}")
 OVERSIZED = ()
 PARENT = None
+NATIVE = False
+GROUPS_PER_JOB = 2
+TREE_LIMIT = 20 * MIB
+FETCH_TIMEOUT = 95
 
 def set_profile(name):
-    global PIN, REMOTE, EXPECTED, RELPATH, SLUG, PACK_LIMIT, META_LIMIT, SPLIT_FINAL, MAX_CHUNK_BYTES, OVERSIZED, PARENT
+    global PIN, REMOTE, EXPECTED, RELPATH, SLUG, PACK_LIMIT, META_LIMIT, SPLIT_FINAL, MAX_CHUNK_BYTES, OVERSIZED, PARENT, NATIVE, GROUPS_PER_JOB, TREE_LIMIT, FETCH_TIMEOUT
     if name == "dawn":
+        return
+    if name in {"rust-native-source", "llvm-native-source", "crubit-native-source"}:
+        profile = {
+            "rust-native-source": ("96a18bf5ffa2b24f9cf3d1c731a9eb121c1acad9", "https://chromium.googlesource.com/external/github.com/rust-lang/rust", (229485048, 64038, 10044208, 13), "third_party/rust-src", 56, 80),
+            "llvm-native-source": ("c3223914b50811fb3be915840f06456acb83d096", "https://chromium.googlesource.com/external/github.com/llvm/llvm-project", (2412981007, 188979, 25784677, 0), "third_party/llvm", 384, 416),
+            "crubit-native-source": ("6cdbd6b427cbaf539e32c84d8df42a4830981304", "https://chromium.googlesource.com/external/github.com/google/crubit", (25770310, 3045, 1383813, 0), "third_party/rust-toolchain-intermediate/crubit", 8, 16),
+        }[name]
+        PIN, REMOTE, EXPECTED, RELPATH, pack_mib, meta_mib = profile
+        SLUG, NATIVE, SPLIT_FINAL = name, True, True
+        PACK_LIMIT, META_LIMIT = pack_mib * MIB, meta_mib * MIB
+        GROUPS_PER_JOB = 3
+        if name == "llvm-native-source":
+            TREE_LIMIT, FETCH_TIMEOUT = 40 * MIB, 180
         return
     if name in {"dawn-egl-registry", "dawn-opengl-registry", "dawn-directx-headers", "dawn-directx-shader-compiler", "dawn-glfw3", "dawn-webgpu-cts", "dawn-webgpu-headers"}:
         profile = {
@@ -86,6 +103,8 @@ def set_profile(name):
         # JetStream alone has an independently measured 67,370,488-byte blob.
         # Keep the rate/entry limits unchanged; all other profiles remain 64 MiB.
         MAX_CHUNK_BYTES = 65 * MIB if name in {"jetstream-main", "jetstream-v3"} else 64 * MIB
+        if name in {"tflite", "catapult", "litert", "jetstream-main", "jetstream-v3"}:
+            GROUPS_PER_JOB = 3
         return
     if name != "devtools":
         raise ValueError("Unknown measured large checkout")
@@ -121,7 +140,7 @@ def fetch(repo):
     def bound():
         resource.setrlimit(resource.RLIMIT_FSIZE, (PACK_LIMIT, PACK_LIMIT))
     git(repo, "-c", "fetch.unpackLimit=1", "-c", "gc.auto=0", "fetch",
-        "--depth=1", "--no-tags", REMOTE, PIN, timeout=95, preexec_fn=bound)
+        "--depth=1", "--no-tags", REMOTE, PIN, timeout=FETCH_TIMEOUT, preexec_fn=bound)
     head = git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}", timeout=5,
                stdout=subprocess.PIPE).stdout.strip()
     if head.decode("ascii") != PIN:
@@ -130,7 +149,7 @@ def fetch(repo):
     git(repo, "read-tree", PIN, timeout=20)
 
 def tree_plan(raw):
-    if not 0 < len(raw) <= 20 * MIB:
+    if not 0 < len(raw) <= TREE_LIMIT:
         raise ValueError("Large Git tree metadata bound exceeded")
     seen = set()
     entries = []
@@ -475,14 +494,36 @@ def install_git(repo, ready, scratch, dev, boot):
 def main(root, boot):
     src = root / "src"
     dest = src / RELPATH
-    if dest.parent.resolve(strict=True) != dest.parent:
+    if dest.parent.resolve(strict=not NATIVE) != dest.parent:
         raise ValueError("Large checkout target parent resolves through a link")
     dev = src.stat().st_dev
-    safe_dir(dest.parent, dev, False)
-    original = safe_dir(dest, dev, False)
+    if NATIVE:
+        # Generated source destinations are not Chromium gitlinks. Only exact
+        # reviewed version scripts and pinned root may authorize their creation.
+        head = git(src, "rev-parse", "--verify", "HEAD", stdout=subprocess.PIPE, timeout=5).stdout.strip()
+        if head.decode("ascii") != ROOT_PIN:
+            raise ValueError("Native source root HEAD differs")
+        for rel, digest in (("tools/clang/scripts/update.py", "14a51945c313a9eb5d01b2a14963535552fa58e8"),
+                            ("tools/rust/update_rust.py", "43e270c12fb115d025e28fb420d86350af2b259b")):
+            path = src / rel
+            if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_dev != dev:
+                raise ValueError("Native version script is not a regular checkout file")
+            actual = git(src, "hash-object", "--no-filters", "--", rel, stdout=subprocess.PIPE, timeout=5).stdout.strip()
+            if actual.decode("ascii") != digest:
+                raise ValueError("Native version script does not match reviewed pin")
+        safe_dir(src / "third_party", dev, False)
+        if SLUG == "crubit-native-source":
+            safe_dir(dest.parent, dev)
+        safe_dir(dest.parent, dev, False)
+        original = safe_dir(dest, dev)
+    else:
+        safe_dir(dest.parent, dev, False)
+        original = safe_dir(dest, dev, False)
     if next(dest.iterdir(), None) is not None:
         raise ValueError("Large checkout destination is not an empty placeholder; preserved")
-    if PARENT:
+    if NATIVE:
+        rel, link = RELPATH, None
+    elif PARENT:
         parent_path, parent_pin, deps_blob = PARENT
         parent = src / parent_path
         safe_dir(parent, dev, False)
@@ -508,7 +549,7 @@ def main(root, boot):
         rel = RELPATH
         link = git(src, "ls-tree", "-z", ROOT_PIN, "--", rel,
                    stdout=subprocess.PIPE, timeout=6).stdout
-    if link != f"160000 commit {PIN}\t{rel}\0".encode():
+    if not NATIVE and link != f"160000 commit {PIN}\t{rel}\0".encode():
         raise ValueError("Pinned Git tree disagrees with measured checkout plan")
     scratch = root / f".chromium-{SLUG}-stage-{PIN}"
     if not os.path.lexists(scratch):
@@ -553,7 +594,7 @@ def main(root, boot):
             proc = subprocess.Popen(["git", "-C", str(repo), "cat-file", "--batch"],
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             try:
-                for ix, group, receipt_path, receipt in todo[:2]:
+                for ix, group, receipt_path, receipt in todo[:GROUPS_PER_JOB]:
                     health(boot)
                     for j, entry in enumerate(group):
                         if j % 256 == 0:
@@ -566,8 +607,8 @@ def main(root, boot):
                 proc.stdin.close()
                 if proc.wait(timeout=10):
                     raise ValueError("Pinned object feeder failed")
-        if len(todo) > 2:
-            print(f"stage={SLUG}-deferred remaining_chunks={len(todo)-2} paced_bytes={pace.bytes}", flush=True)
+        if len(todo) > GROUPS_PER_JOB:
+            print(f"stage={SLUG}-deferred remaining_chunks={len(todo)-GROUPS_PER_JOB} paced_bytes={pace.bytes}", flush=True)
             return
         if SPLIT_FINAL and todo:
             print(f"stage={SLUG}-metadata-deferred paced_bytes={pace.bytes}", flush=True)
