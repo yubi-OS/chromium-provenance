@@ -8,6 +8,10 @@ name: Chromium ARM64 sync and GN
 on:
   workflow_dispatch:
     inputs:
+      git_probe_sd:
+        description: 'Fetch the same small dependency into isolated scratch on the verified Ubuntu SD'
+        type: boolean
+        default: false
       git_probe:
         description: 'Fetch one small pinned dependency into tmpfs only'
         type: boolean
@@ -49,7 +53,7 @@ env:
 
 jobs:
   bounded-git-probe:
-    if: github.ref == 'refs/heads/main' && inputs.git_probe
+    if: github.ref == 'refs/heads/main' && (inputs.git_probe || inputs.git_probe_sd)
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 3
     steps:
@@ -57,16 +61,33 @@ jobs:
         shell: bash
         env:
           ACTUAL_RUNNER: ${{ runner.name }}
+          PROBE_SD: ${{ inputs.git_probe_sd }}
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_NOSYSTEM: '1'
           GIT_TERMINAL_PROMPT: '0'
         run: |
           set -euo pipefail
           [ "$ACTUAL_RUNNER" = ubuntu ] || { echo '::error::Git probe requires runner ubuntu'; exit 1; }
-          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
-          python3 -I -B -c 'import os; s=os.statvfs("/dev/shm"); raise SystemExit(0 if s.f_bavail*s.f_frsize >= 512*1024**2 else "Not enough tmpfs space")'
+          probe_root=/dev/shm
+          error_counter=
+          if [ "$PROBE_SD" = true ]; then
+            probe_root=$(realpath -e -- "$BUILD_ROOT")
+            [ "$probe_root" = /srv/chromium-ci/chromium-build ] || exit 1
+            [ "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$probe_root")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd' ] || {
+              echo '::error::SD identity did not match; no probe writes'
+              exit 1
+            }
+            error_counter=/sys/fs/ext4/mmcblk0p1/errors_count
+            [ "$(cat "$error_counter")" = 0 ] || {
+              echo '::error::SD already reports ext4 errors; no probe writes'
+              exit 1
+            }
+          else
+            test "$(findmnt -n -o FSTYPE -T "$probe_root")" = tmpfs
+          fi
+          python3 -I -B -c 'import os,sys; s=os.statvfs(sys.argv[1]); raise SystemExit(0 if s.f_bavail*s.f_frsize >= 512*1024**2 else "Not enough scratch space")' "$probe_root"
           umask 077
-          scratch=$(mktemp -d /dev/shm/chromium-cpu-features-probe.XXXXXXXX)
+          scratch=$(mktemp -d "$probe_root/chromium-cpu-features-probe.XXXXXXXX")
           trap 'rm -rf -- "$scratch"' EXIT
           ulimit -f 32768
           dep=https://chromium.googlesource.com/external/github.com/google/cpu_features.git
@@ -77,10 +98,15 @@ jobs:
           timeout --kill-after=5s 60s nice -n 19 ionice -c3 git -C "$scratch" -c gc.auto=0 -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=20 fetch --progress --no-tags --depth=1 "$dep" "$rev"
           actual=$(git -C "$scratch" rev-parse --verify 'FETCH_HEAD^{commit}')
           [ "$actual" = "$rev" ]
+          if [ -n "$error_counter" ]; then
+            count=$(cat "$error_counter")
+            printf 'SD ext4 error counter after fetch: %s\n' "$count"
+            [ "$count" = 0 ]
+          fi
           printf '%s stage=git-fetch-complete pinned=%s boot=%s\n' "$(date -u +%FT%TZ)" "$actual" "$(cat /proc/sys/kernel/random/boot_id)"
 
   startup-diagnostics:
-    if: github.ref == 'refs/heads/main' && (inputs.diagnostics_only || inputs.eval_deps) && !inputs.git_probe
+    if: github.ref == 'refs/heads/main' && (inputs.diagnostics_only || inputs.eval_deps) && !inputs.git_probe && !inputs.git_probe_sd
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 3
     steps:
@@ -183,7 +209,7 @@ jobs:
           printf '%s stage=system-python-deps-complete\n' "$(date -u +%FT%TZ)"
 
   setup-probe:
-    if: github.ref == 'refs/heads/main' && inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.git_probe
+    if: github.ref == 'refs/heads/main' && inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.git_probe && !inputs.git_probe_sd
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 5
     steps:
@@ -200,7 +226,7 @@ jobs:
           printf 'Runner %s passed job initialization. No checkout or sync was run.\n' "$ACTUAL_RUNNER"
 
   sync-and-gn:
-    if: github.ref == 'refs/heads/main' && !inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.git_probe
+    if: github.ref == 'refs/heads/main' && !inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.git_probe && !inputs.git_probe_sd
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 600
     defaults:
