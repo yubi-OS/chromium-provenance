@@ -14,12 +14,12 @@ env:
   BUILD_ROOT: /mnt/extended/chromium-build
 
 jobs:
-  recover-cpu-features:
+  recover-small-dependencies:
     if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 3
     steps:
-      - name: Materialize the pinned cpu_features dependency into its empty placeholder
+      - name: Materialize a small batch of pinned dependencies without overwriting local work
         shell: bash
         env:
           ACTUAL_RUNNER: ${{ runner.name }}
@@ -31,15 +31,27 @@ jobs:
           test "$root" = /srv/chromium-ci/chromium-build
           test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$root")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
           test -d "$root/src" && test ! -L "$root/src"
+          test -d "$root/src/.git" && test ! -L "$root/src/.git"
+          test -d "$root/src/.git/objects" && test ! -L "$root/src/.git/objects"
+          test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$root/src/.git/objects")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          test ! -e "$root/src/.git/objects/info/alternates" && test ! -L "$root/src/.git/objects/info/alternates"
           test "$(git -C "$root/src" rev-parse --verify HEAD)" = 320e043c27115e490236803d38a3bac84239eff5
           test -f "$root/src/DEPS" && test ! -L "$root/src/DEPS"
           test "$(git hash-object --no-filters -- "$root/src/DEPS")" = 28fd564cb21d0747a8b448ce59fb72045f32912d
           test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          for pair in gclient.py:dac8d4bed3fd8ba11ac8a54de18600d41e221a13 gclient_eval.py:52ab4cf9610c9739c2f25a257dea3677c0213d83; do
+            path="$root/depot_tools/${pair%%:*}"
+            test -f "$path" && test ! -L "$path"
+            test "$(git hash-object --no-filters -- "$path")" = "${pair#*:}"
+          done
+          test -f "$root/.gclient" && test ! -L "$root/.gclient"
+          export DEPOT_TOOLS_METRICS=0 DEPOT_TOOLS_COLLECT_METRICS=0
           boot=$(cat /proc/sys/kernel/random/boot_id)
           printf '%s boot=%s stage=dependency-recovery-preflight\n' "$(date -u +%FT%TZ)" "$boot"
-          timeout --kill-after=5s 60s nice -n 19 ionice -c3 python3 -I -B - "$root" <<'PY'
+          timeout --kill-after=5s 105s nice -n 19 ionice -c3 python3 -I -B - "$root" <<'PY'
           import os
-          from pathlib import Path
+          from pathlib import Path, PurePosixPath
+          import re
           import resource
           import stat
           import subprocess
@@ -47,23 +59,99 @@ jobs:
           import tempfile
 
           root = Path(sys.argv[1])
-          parts = ("src", "third_party", "cpu_features")
-          remote = "https://chromium.googlesource.com/external/github.com/google/cpu_features.git"
-          pin = "81d13c49649f0714dd41fb56bb246398b6584085"
           mount_dev = root.stat().st_dev
           base_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOATIME
+          candidates = (
+              "src/third_party/farmhash/src",
+              "src/third_party/readability/src",
+          )
 
-          def checked_empty(parent):
-              fd = os.open("src", base_flags, dir_fd=parent)
+          def pinned_plan():
+              tempfile.tempdir = "/dev/shm"
+              os.chdir(root)
+              sys.path.insert(0, str(root / "depot_tools"))
+              parser_guard = True
+
+              def read_only(event, args):
+                  if not parser_guard:
+                      return
+                  if event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+                      raise PermissionError("DEPS parser attempted a write")
+                  if event.startswith(("socket.", "subprocess.", "os.exec", "os.spawn")):
+                      raise PermissionError("DEPS parser attempted network or subprocess access")
+                  if event in {"os.system", "os.remove", "os.rename", "os.mkdir", "os.rmdir", "os.symlink", "os.link", "os.chmod", "os.chown", "os.utime", "os.truncate", "os.posix_spawn", "os.fork", "os.forkpty"}:
+                      raise PermissionError("DEPS parser attempted mutation or process creation")
+
+              sys.addaudithook(read_only)
+              plan = {}
+              counts = {"active_without_pin": 0, "duplicate": 0}
+              sha = re.compile(r"[0-9a-f]{40}")
+              safe_name = re.compile(r"src(?:/[a-zA-Z0-9_.+-]+)+")
+              try:
+                  import gclient
+
+                  def no_scm(*args, **kwargs):
+                      raise RuntimeError("SCM operation blocked")
+
+                  def collect(client, command, args):
+                      if command != "update" or args:
+                          raise RuntimeError("Unexpected gclient dispatch")
+                      (solution,) = client.dependencies
+                      if (solution.name != "src" or solution.managed or solution.deps_file != "DEPS"
+                              or solution.url != "https://chromium.googlesource.com/chromium/src.git"):
+                          raise RuntimeError("Unexpected solution configuration")
+                      solution.ParseDepsFile(read_submodule_state=False)
+                      if not solution.deps_parsed or solution.git_dependencies_state != "SYNC":
+                          raise RuntimeError("Unexpected root dependencies mode")
+                      for dep in solution.dependencies:
+                          if not isinstance(dep, gclient.GitDependency) or not dep.should_process:
+                              continue
+                          name = dep.name
+                          url = dep.url
+                          pin = url.rpartition("@")[2] if isinstance(url, str) else ""
+                          if (not sha.fullmatch(pin) or not safe_name.fullmatch(name)
+                                  or any(part in {".", "..", ".git"} for part in PurePosixPath(name).parts)):
+                              counts["active_without_pin"] += 1
+                              continue
+                          if name not in candidates:
+                              continue
+                          if name in plan:
+                              counts["duplicate"] += 1
+                              continue
+                          plan[name] = (url.rpartition('@')[0], pin)
+                      return 0
+
+                  gclient.GitDependency.CreateSCM = no_scm
+                  gclient.GClient.RunOnDeps = collect
+                  rc = gclient.CMDsync(gclient.OptionParser(), [
+                      "--nohooks", "--noprehooks", "--no-history", "--jobs", "1",
+                      "--ignore-dep-type", "cipd", "--ignore-dep-type", "gcs",
+                  ])
+                  if rc != 0 or not plan or counts["duplicate"]:
+                      raise SystemExit("Unable to build unique active Git plan")
+              finally:
+                  parser_guard = False
+              return plan
+
+          def read_detached(gd):
+              fd = os.open("HEAD", os.O_RDONLY | os.O_NOFOLLOW | os.O_NOATIME | os.O_NONBLOCK, dir_fd=gd)
+              with os.fdopen(fd, "rb") as f:
+                  st = os.fstat(f.fileno())
+                  if not stat.S_ISREG(st.st_mode) or st.st_dev != mount_dev or st.st_size > 64:
+                      raise ValueError("dependency HEAD exceeds bounds")
+                  return f.read(64).strip().decode("ascii")
+
+          def checked_empty(parent, target):
+              fd = os.open(target, base_flags, dir_fd=parent)
               try:
                   st = os.fstat(fd)
                   if st.st_dev != mount_dev or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) not in (0o755, 0o775):
-                      raise SystemExit("Dependency placeholder ownership, mode or mount is unexpected")
+                      raise ValueError("Dependency placeholder ownership, mode or mount is unexpected")
                   with os.scandir(fd) as it:
                       if next(it, None) is not None:
-                          raise SystemExit("Dependency placeholder is not empty; no replacement")
+                          raise ValueError("Dependency placeholder is not empty; no replacement")
                   if os.listxattr(fd):
-                      raise SystemExit("Dependency placeholder carries extended metadata; no replacement")
+                      raise ValueError("Dependency placeholder carries extended metadata; no replacement")
                   return st
               finally:
                   os.close(fd)
@@ -71,62 +159,116 @@ jobs:
           def low_limits():
               resource.setrlimit(resource.RLIMIT_FSIZE, (8 * 1024**2, 8 * 1024**2))
 
-          parent = os.open(root, base_flags)
-          try:
-              for name in parts:
-                  nxt = os.open(name, base_flags, dir_fd=parent)
-                  os.close(parent)
-                  parent = nxt
-                  if os.fstat(parent).st_dev != mount_dev:
-                      raise SystemExit("Refusing to cross a mount")
-              original = checked_empty(parent)
-              print("stage=dependency-placeholder-empty path=src/third_party/cpu_features/src", flush=True)
-              with tempfile.TemporaryDirectory(dir=root, prefix=".cpu-features-recover.") as td:
-                  td = Path(td)
-                  staging = td / "ready"
-                  staging.mkdir()
-                  env = {"PATH": os.environ["PATH"], "HOME": str(td), "LC_ALL": "C",
-                         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
-                         "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
-                  def git(*args, timeout=5):
-                      return subprocess.run(
-                          ["git", "-C", str(staging), "-c", "gc.auto=0", "-c", "core.hooksPath=/dev/null",
-                           "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=15", *args],
-                          env=env, check=True, text=True, stdout=subprocess.PIPE,
-                          timeout=timeout, preexec_fn=low_limits,
-                      ).stdout.strip()
-                  git("init", "-q", "--template=")
-                  git("remote", "add", "origin", remote)
-                  print(f"stage=dependency-fetch-start pin={pin}", flush=True)
-                  git("fetch", "--progress", "--no-tags", "--depth=1", "origin", pin, timeout=30)
-                  if git("rev-parse", "--verify", "FETCH_HEAD^{commit}") != pin:
-                      raise SystemExit("Fetched dependency pin mismatch")
-                  git("checkout", "-q", "--detach", pin)
-                  if git("rev-parse", "--verify", "HEAD") != pin or git("status", "--porcelain", "--untracked-files=no"):
-                      raise SystemExit("Staged dependency checkout did not verify clean")
-                  print("stage=dependency-staged-and-verified", flush=True)
-                  fresh = checked_empty(parent)
-                  if (original.st_dev, original.st_ino) != (fresh.st_dev, fresh.st_ino):
-                      raise SystemExit("Dependency placeholder changed; no replacement")
-                  if os.stat(root.joinpath(*parts)).st_ino != os.fstat(parent).st_ino:
-                      raise SystemExit("Dependency parent changed; no replacement")
-                  os.chmod(staging, stat.S_IMODE(original.st_mode))
-                  os.rename(staging, "src", dst_dir_fd=parent)
-                  placed_fd = os.open("src", base_flags, dir_fd=parent)
+
+          def restore(name, remote, pin):
+              parts = name.split("/")
+              parent = os.open(root, base_flags)
+              try:
+                  for part in parts[:-1]:
+                      nxt = os.open(part, base_flags, dir_fd=parent)
+                      os.close(parent)
+                      parent = nxt
+                      if os.fstat(parent).st_dev != mount_dev:
+                          raise SystemExit("Refusing to cross a mount")
+                  target = parts[-1]
+                  fd = os.open(target, base_flags, dir_fd=parent)
                   try:
-                      git_fd = os.open(".git", base_flags, dir_fd=placed_fd)
+                      if os.fstat(fd).st_dev != mount_dev:
+                          raise ValueError("dependency target is on another mount")
                       try:
-                          head_fd = os.open("HEAD", os.O_RDONLY | os.O_NOFOLLOW | os.O_NOATIME, dir_fd=git_fd)
-                          with os.fdopen(head_fd, "rb") as handle:
-                              if handle.read(64).strip() != pin.encode("ascii"):
-                                  raise SystemExit("Placed dependency HEAD did not verify")
-                      finally:
-                          os.close(git_fd)
+                          gd = os.open(".git", base_flags, dir_fd=fd)
+                      except FileNotFoundError:
+                          gd = None
+                      if gd is not None:
+                          try:
+                              if os.fstat(gd).st_dev != mount_dev:
+                                  raise ValueError("dependency Git metadata is on another mount")
+                              if read_detached(gd) == pin:
+                                  print(f"stage=dependency-already-present path={name} pin={pin}", flush=True)
+                                  return "already"
+                              raise ValueError("nonempty checkout preserved; HEAD is not the required detached pin")
+                          finally:
+                              os.close(gd)
                   finally:
-                      os.close(placed_fd)
-                  print(f"stage=dependency-placed-and-verified pin={pin}", flush=True)
-          finally:
-              os.close(parent)
+                      os.close(fd)
+                  original = checked_empty(parent, target)
+                  print(f"stage=dependency-placeholder-empty path={name}", flush=True)
+                  with tempfile.TemporaryDirectory(dir=root, prefix=".small-dependency-recover.") as td:
+                      td = Path(td)
+                      staging = td / "ready"
+                      staging.mkdir()
+                      env = {"PATH": os.environ["PATH"], "HOME": str(td), "LC_ALL": "C",
+                             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                             "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+                      def git(*args, timeout=5):
+                          return subprocess.run(
+                              ["git", "-C", str(staging), "-c", "gc.auto=0", "-c", "core.hooksPath=/dev/null",
+                               "-c", "http.followRedirects=false", "-c", "fetch.unpackLimit=1",
+                               "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=15", *args],
+                              env=env, check=True, text=True, stdout=subprocess.PIPE,
+                              timeout=timeout, preexec_fn=low_limits,
+                          ).stdout.strip()
+                      git("init", "-q", "--template=")
+                      git("remote", "add", "origin", remote)
+                      print(f"stage=dependency-fetch-start pin={pin}", flush=True)
+                      git("fetch", "--progress", "--no-tags", "--depth=1", "origin", pin, timeout=30)
+                      if git("rev-parse", "--verify", "FETCH_HEAD^{commit}") != pin:
+                          raise SystemExit("Fetched dependency pin mismatch")
+                      git("checkout", "-q", "--detach", pin)
+                      if git("rev-parse", "--verify", "HEAD") != pin or git("status", "--porcelain", "--untracked-files=no"):
+                          raise SystemExit("Staged dependency checkout did not verify clean")
+                      print("stage=dependency-staged-and-verified", flush=True)
+                      fresh = checked_empty(parent, target)
+                      if (original.st_dev, original.st_ino) != (fresh.st_dev, fresh.st_ino):
+                          raise SystemExit("Dependency placeholder changed; no replacement")
+                      if os.stat(root.joinpath(*parts[:-1])).st_ino != os.fstat(parent).st_ino:
+                          raise SystemExit("Dependency parent changed; no replacement")
+                      os.chmod(staging, stat.S_IMODE(original.st_mode))
+                      os.rename(staging, target, dst_dir_fd=parent)
+                      placed_fd = os.open(target, base_flags, dir_fd=parent)
+                      try:
+                          git_fd = os.open(".git", base_flags, dir_fd=placed_fd)
+                          try:
+                              head_fd = os.open("HEAD", os.O_RDONLY | os.O_NOFOLLOW | os.O_NOATIME, dir_fd=git_fd)
+                              with os.fdopen(head_fd, "rb") as handle:
+                                  if handle.read(64).strip() != pin.encode("ascii"):
+                                      raise SystemExit("Placed dependency HEAD did not verify")
+                          finally:
+                              os.close(git_fd)
+                      finally:
+                          os.close(placed_fd)
+                      print(f"stage=dependency-placed-and-verified path={name} pin={pin}", flush=True)
+                      return "recovered"
+              finally:
+                  os.close(parent)
+
+          plan = pinned_plan()
+          repo = root / "src"
+          prefix = "https://chromium.googlesource.com/"
+          git_env = {"PATH": os.environ["PATH"], "HOME": "/dev/shm", "LC_ALL": "C",
+                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                     "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
+                     "GIT_NO_LAZY_FETCH": "1", "GIT_LITERAL_PATHSPECS": "1"}
+          results = {}
+          for name in candidates:
+              try:
+                  remote, pin = plan[name]
+                  if not remote.startswith(prefix) or not re.fullmatch(r"[a-zA-Z0-9_./+-]+", remote[len(prefix):]):
+                      raise ValueError("remote is not an approved Chromium mirror")
+                  path = name.removeprefix("src/")
+                  raw = subprocess.run(["git", "-C", str(repo), "ls-tree", "-z", "HEAD", "--", path],
+                                       env=git_env, stdout=subprocess.PIPE, timeout=4, check=True).stdout
+                  if raw != f"160000 commit {pin}\t{path}\0".encode("ascii"):
+                      raise ValueError("immutable root tree independently disagrees with DEPS pin")
+                  print(f"stage=dependency-pin-agreement path={name} pin={pin}", flush=True)
+                  results[name] = restore(name, remote, pin)
+              except (OSError, ValueError, KeyError, subprocess.SubprocessError, SystemExit) as exc:
+                  results[name] = "blocked"
+                  print(f"stage=dependency-blocked path={name} reason={exc}", flush=True)
+          print("stage=small-batch-summary " + " ".join(k+"="+str(list(results.values()).count(k))
+                for k in ("recovered", "already", "blocked")), flush=True)
+          if "blocked" in results.values():
+              raise SystemExit("Some dependency paths were preserved and still need review")
           PY
           test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
           test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
