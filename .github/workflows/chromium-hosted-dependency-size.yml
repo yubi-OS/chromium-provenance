@@ -17,13 +17,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - dependency: ots
-            remote: https://chromium.googlesource.com/external/github.com/khaledhosny/ots.git
-            pin: 46bea9879127d0ff1c6601b078e2ce98e83fcd33
-          - dependency: expat
-            remote: https://chromium.googlesource.com/external/github.com/libexpat/libexpat.git
-            pin: a851869e111c06fbcdc89edf639abf5fc2b6deba
-    timeout-minutes: 3
+          - dependency: harfbuzz
+            remote: https://chromium.googlesource.com/external/github.com/harfbuzz/harfbuzz.git
+            pin: 316e8022228475d7cf35c2b08f6acd5ebf93da57
+          - dependency: liblouis
+            remote: https://chromium.googlesource.com/external/liblouis-github.git
+            pin: 9700847afb92cb35969bdfcbbfbbb74b9c7b3376
+          - dependency: vulkan-headers
+            remote: https://chromium.googlesource.com/external/github.com/KhronosGroup/Vulkan-Headers
+            pin: 88487f687f3100ebe1d3559a8a34d971ee85b977
     steps:
       - name: Measure the exact pinned pack and tree without checkout
         shell: bash
