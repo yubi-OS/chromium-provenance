@@ -62,7 +62,7 @@ jobs:
           esac
           boot=$(cat /proc/sys/kernel/random/boot_id)
           printf '%s boot=%s stage=native-rust-b-preflight phase=%s\n' "$(date -u +%FT%TZ)" "$boot" "$PHASE"
-          timeout --kill-after=30s "$limit" nice -n 10 ionice -c3 python3 -I -B scripts/ci/guarded_native_rust_b.py "$root" "$boot" "$PHASE"
+          timeout --kill-after=30s "$limit" nice -n 10 ionice -c3 python3 -I -B scripts/ci/guarded_native_rust_b_native_cargo.py "$root" "$boot" "$PHASE"
           test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
           test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
           printf '%s boot=%s stage=native-rust-b-postflight phase=%s\n' "$(date -u +%FT%TZ)" "$boot" "$PHASE"
