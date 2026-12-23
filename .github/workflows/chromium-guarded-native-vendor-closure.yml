@@ -37,6 +37,7 @@ jobs:
           test "$(git -C "$src" rev-parse HEAD)" = 320e043c27115e490236803d38a3bac84239eff5
           test "$(git hash-object --no-filters -- "$src/DEPS")" = 28fd564cb21d0747a8b448ce59fb72045f32912d
           test "$(git -C "$src/third_party/rust-src" rev-parse HEAD)" = 41b321963cf979d564d4bb447d9a09347664659f
+          python3 -I -B scripts/ci/verify_native_llvm_receipt.py "$inter/llvm-host-install"
           test -x "$inter/llvm-host-install/bin/llvm-config"
           "$inter/llvm-host-install/bin/llvm-config" --version | grep -E '^24\.'
           boot=$(cat /proc/sys/kernel/random/boot_id)
