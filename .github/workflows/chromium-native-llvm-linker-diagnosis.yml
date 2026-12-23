@@ -1,0 +1,55 @@
+name: Chromium native LLVM linker prerequisite diagnosis
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: chromium-high-mem
+  cancel-in-progress: false
+jobs:
+  linker-diagnosis:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 3
+    steps:
+      - name: Inspect only failed LLVM linker probe and native package metadata
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$ACTUAL_RUNNER" = ubuntu
+          test "$(uname -m)" = aarch64
+          root=$(realpath -e -- /mnt/extended/chromium-build)
+          test "$root" = /srv/chromium-ci/chromium-build
+          test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$root")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          boot=$(cat /proc/sys/kernel/random/boot_id)
+          printf '%s boot=%s stage=native-linker-diagnosis\n' "$(date -u +%FT%TZ)" "$boot"
+          /usr/bin/clang++ --version
+          for p in /usr/bin/ld.lld /usr/bin/ld.lld-23 /usr/bin/ld.lld-24; do
+            if test -x "$p"; then file -L "$p"; "$p" --version; fi
+          done
+          apt-cache policy lld lld-23 lld-24
+          dpkg-query -W -f='${Package}=${Version}\t${db:Status-Abbrev}\n' clang clang-23 clang-24 llvm llvm-23 llvm-24 lld lld-23 lld-24 || true
+          export LC_ALL=C
+          timeout 25s apt-get -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= --simulate --no-install-recommends --no-remove --no-upgrade install lld || true
+          log="$root/src/third_party/rust-toolchain-intermediate/llvm-host-build/CMakeFiles/CMakeConfigureLog.yaml"
+          if test -f "$log" && ! test -L "$log"; then
+            test "$(realpath -e -- "$log")" = "$log"
+            test "$(stat -c %s "$log")" -le 16777216
+            grep -B 14 -A 30 -F 'CXX_SUPPORTS_CUSTOM_LINKER' "$log" | tail -n 65 || true
+          fi
+          work=$(mktemp -d /dev/shm/chromium-linker-check.XXXXXXXX)
+          trap 'rm -rf -- "$work"' EXIT
+          printf 'int main(){return 0;}\n' > "$work/test.cc"
+          sysroot="$root/src/third_party/llvm-build-tools/debian_bullseye_arm64_sysroot"
+          if /usr/bin/clang++ --sysroot="$sysroot" -fuse-ld=lld "$work/test.cc" -o "$work/probe"; then
+            file -L "$work/probe"
+            printf 'stage=lld-link-probe-success\n'
+          else
+            printf 'stage=lld-link-probe-failed\n'
+          fi
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          printf '%s boot=%s stage=native-linker-diagnosis-complete\n' "$(date -u +%FT%TZ)" "$boot"
