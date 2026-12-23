@@ -119,6 +119,8 @@ def set_profile(name):
         PARENT = ("third_party/angle", "a7c669049dfa4981aa817c3132148d7e765645e2", "ba604f6dcb9287041e3daaf689d7a24879062f41")
         PACK_LIMIT, META_LIMIT, SPLIT_FINAL = 72 * MIB, 96 * MIB, True
         OVERSIZED = (("android/cts/main/src/vk-main-2024-03-01-part1.txt", "22287910623709be648bfbb3cb7134f0a32a9440", "100644", 78755014), ("android/cts/main/src/vk-main-2024-03-01-part2.txt", "c661342f6bdaf05629190922ca610cff7e79601c", "100644", 67859629))
+        # Use the already proven three-group ordinary window; retain range and pace guards.
+        GROUPS_PER_JOB = 3
         return
     if name in {"hunspell", "wasm-corpus", "tflite", "catapult", "litert", "jetstream-main", "jetstream-v3"}:
         profile = {
