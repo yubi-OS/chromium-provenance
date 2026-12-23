@@ -16,6 +16,10 @@ on:
         description: 'Fetch one small pinned dependency into tmpfs only'
         type: boolean
         default: false
+      probe_index_snapshot:
+        description: 'Read one bounded Git index and parse its verified copy in tmpfs only'
+        type: boolean
+        default: false
       probe_gitlinks:
         description: 'Verify pinned Git submodule commands in a tiny tmpfs fixture, not the live checkout'
         type: boolean
@@ -118,7 +122,7 @@ jobs:
           printf '%s stage=git-fetch-complete pinned=%s boot=%s\n' "$(date -u +%FT%TZ)" "$actual" "$(cat /proc/sys/kernel/random/boot_id)"
 
   startup-diagnostics:
-    if: github.ref == 'refs/heads/main' && (inputs.diagnostics_only || inputs.eval_deps || inputs.parse_root_deps || inputs.probe_gitlinks) && !inputs.git_probe && !inputs.git_probe_sd
+    if: github.ref == 'refs/heads/main' && (inputs.diagnostics_only || inputs.eval_deps || inputs.parse_root_deps || inputs.probe_gitlinks || inputs.probe_index_snapshot) && !inputs.git_probe && !inputs.git_probe_sd
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 3
     steps:
@@ -418,8 +422,146 @@ jobs:
           test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
           printf '%s boot=%s stage=gitlink-verified\n' "$(date -u +%FT%TZ)" "$boot"
 
+      - name: Copy one bounded Git index to tmpfs and parse it without the worktree
+        if: inputs.probe_index_snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=$(realpath -e -- "$BUILD_ROOT")
+          test "$root" = /srv/chromium-ci/chromium-build
+          test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$root")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          test -d "$root/src" && test ! -L "$root/src"
+          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          python3 -I -B -c 'import os; s=os.statvfs("/dev/shm"); assert s.f_bavail*s.f_frsize >= 512*1024**2'
+          boot=$(cat /proc/sys/kernel/random/boot_id)
+          printf '%s boot=%s stage=index-probe-preflight\n' "$(date -u +%FT%TZ)" "$boot"
+          timeout --kill-after=3s 50s nice -n 19 ionice -c3 python3 -I -B - "$root" <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+          import resource
+          import stat
+          import struct
+          import subprocess
+          import sys
+          import tempfile
+          import time
+
+          root = Path(sys.argv[1])
+          limit = 80 * 1024**2
+          chunk = 256 * 1024
+          rate = 6 * 1024**2
+          gitdir = root / "src/.git"
+          if gitdir.is_symlink() or not gitdir.is_dir():
+              raise SystemExit("Nonstandard checkout; refusing to follow alternate Git storage")
+
+          def index_identity(s):
+              return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+          def check_index_lock():
+              if os.path.lexists(gitdir / "index.lock"):
+                  raise SystemExit("Live Git index is locked; no probe")
+
+          def limit_capture():
+              resource.setrlimit(resource.RLIMIT_FSIZE, (128 * 1024**2, 128 * 1024**2))
+
+          def records(path):
+              pending = b""
+              with path.open("rb") as f:
+                  for block in iter(lambda: f.read(65536), b""):
+                      parts = (pending + block).split(b"\x00")
+                      pending = parts.pop()
+                      if len(pending) > 16384:
+                          raise RuntimeError("Unexpectedly long index record")
+                      yield from parts
+              if pending:
+                  raise RuntimeError("Truncated NUL-delimited record")
+
+          with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="chromium-index-snapshot.") as tmp:
+              tmp = Path(tmp)
+              checkout = tmp / "empty"
+              checkout.mkdir()
+              snap = tmp / "index"
+              check_index_lock()
+              fd = os.open(gitdir / "index", os.O_RDONLY | os.O_NOFOLLOW | os.O_NOATIME | os.O_NONBLOCK)
+              with os.fdopen(fd, "rb", buffering=0) as src:
+                  st = os.fstat(src.fileno())
+                  if not stat.S_ISREG(st.st_mode) or st.st_dev != root.stat().st_dev or not 32 <= st.st_size <= limit:
+                      raise SystemExit("Live index size/type/device outside bounded probe")
+                  header = src.read(12)
+                  if len(header) != 12:
+                      raise SystemExit("Truncated index header")
+                  signature, version, declared_entries = struct.unpack(">4sII", header)
+                  if signature != b"DIRC" or version not in (2, 3, 4) or not 0 < declared_entries <= 2_000_000:
+                      raise SystemExit("Unknown Git index header")
+                  print(f"stage=index-copy-start bytes={st.st_size} version={version} entries={declared_entries}", flush=True)
+                  digest = hashlib.sha1()  # Verify the existing Git index format, not a new trust boundary.
+                  digest.update(header)
+                  start = time.monotonic()
+                  done = len(header)
+                  with snap.open("xb") as dst:
+                      dst.write(header)
+                      while done < st.st_size - 20:
+                          data = src.read(min(chunk, st.st_size - 20 - done))
+                          if not data:
+                              raise SystemExit("Index changed or ended during bounded copy")
+                          dst.write(data)
+                          digest.update(data)
+                          done += len(data)
+                          time.sleep(max(0, done / rate - (time.monotonic() - start)))
+                      tail = src.read(20)
+                      if not tail or tail == 20 * b"\0":
+                          raise SystemExit("Git index checksum unavailable; cannot validate snapshot")
+                      if len(tail) != 20 or tail != digest.digest() or src.read(1):
+                          raise SystemExit("Git index snapshot checksum or length did not match")
+                      dst.write(tail)
+                  check_index_lock()
+                  if (index_identity(os.fstat(src.fileno())) != index_identity(st)
+                          or index_identity((gitdir / "index").lstat()) != index_identity(st)):
+                      raise SystemExit("Live Git index changed while copying")
+              print("stage=index-copy-complete verified_trailer=true live_stat_unchanged=true", flush=True)
+
+              # Give Git no path back to the live repo or its objects/shared indexes.
+              env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "LC_ALL": "C",
+                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                     "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+              subprocess.run(["git", "init", "-q", "--template=", "--object-format=sha1", str(checkout)],
+                             cwd=tmp, env=env, timeout=4, check=True)
+              env["GIT_INDEX_FILE"] = str(snap)
+              print("stage=tmpfs-index-parse-start", flush=True)
+              out = tmp / "entries"
+              with out.open("xb") as stream:
+                  subprocess.run(["git", "-C", str(checkout), "-c", "core.quotePath=false",
+                                  "ls-files", "-s", "-v", "-z"],
+                                 env=env, stdout=stream, timeout=12, check=True, preexec_fn=limit_capture)
+              links = flagged = unmerged = total = 0
+              for rec in records(out):
+                  fields, sep, path = rec.partition(b"\t")
+                  if not sep or not path:
+                      raise SystemExit("Unexpected Git index record")
+                  flag, mode, oid, stage = fields.split(b" ")
+                  total += 1
+                  if stage != b"0":
+                      unmerged += 1
+                  if mode == b"160000":
+                      if flag == b"H" and stage == b"0":
+                          links += 1
+                      else:
+                          flagged += 1
+              if total != declared_entries:
+                  raise SystemExit(f"Snapshot entry count differs: {total} != {declared_entries}")
+              print(f"stage=tmpfs-index-parse-complete entries={total} gitlinks={links} "
+                    f"other_gitlinks={flagged} unmerged_records={unmerged}", flush=True)
+              if flagged or unmerged:
+                  raise SystemExit("Index needs explicit review before a gitlink-scoped resume")
+          PY
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          printf '%s boot=%s stage=index-probe-verified\n' "$(date -u +%FT%TZ)" "$boot"
+
   setup-probe:
-    if: github.ref == 'refs/heads/main' && inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.parse_root_deps && !inputs.probe_gitlinks && !inputs.git_probe && !inputs.git_probe_sd
+    if: github.ref == 'refs/heads/main' && inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.parse_root_deps && !inputs.probe_gitlinks && !inputs.probe_index_snapshot && !inputs.git_probe && !inputs.git_probe_sd
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 5
     steps:
@@ -436,7 +578,7 @@ jobs:
           printf 'Runner %s passed job initialization. No checkout or sync was run.\n' "$ACTUAL_RUNNER"
 
   sync-and-gn:
-    if: github.ref == 'refs/heads/main' && !inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.parse_root_deps && !inputs.probe_gitlinks && !inputs.git_probe && !inputs.git_probe_sd
+    if: github.ref == 'refs/heads/main' && !inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.parse_root_deps && !inputs.probe_gitlinks && !inputs.probe_index_snapshot && !inputs.git_probe && !inputs.git_probe_sd
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 600
     defaults:
