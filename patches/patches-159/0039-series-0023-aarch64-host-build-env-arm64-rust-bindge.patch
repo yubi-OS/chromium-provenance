@@ -19,6 +19,8 @@ Rebased from patches-156/0039 onto 320e043c (Chromium 159.0.8154.112).
   arm64 Debian sysroot is fetched instead, because build.py uses it as
   CMAKE_SYSROOT for the host LLVM on aarch64 and host_tools.py needs it.
   VendorForStdlib uses /usr/bin/cargo on aarch64 (the beta cargo is x86-64).
+- tools/rust/config.toml.template: selects the pinned external LLVM for
+  aarch64-unknown-linux-gnu, matching the existing x86_64 Linux target.
 - tools/rust/host_tools.py (new in 159): GetHostDebianSysroot() uses the
   arm64 Debian sysroot on aarch64 instead of the hardcoded amd64 one, so
   bindgen and Crubit host builds link against the sysroot the host LLVM
@@ -36,8 +38,9 @@ Rebased from patches-156/0039 onto 320e043c (Chromium 159.0.8154.112).
  tools/clang/translation_unit/CMakeLists.txt |  2 +-
  tools/rust/build_bindgen.py                 |  9 ++++++++-
  tools/rust/build_rust.py                    | 22 +++++++++++++++++++--
+ tools/rust/config.toml.template            | 10 ++++++++++
  tools/rust/host_tools.py                    |  7 ++++++-
- 5 files changed, 40 insertions(+), 5 deletions(-)
+ 6 files changed, 50 insertions(+), 5 deletions(-)
 
 diff --git a/third_party/typescript/typescript.py b/third_party/typescript/typescript.py
 index 7c2db71..2d87278 100755
@@ -182,3 +185,24 @@ index 49ff40b..d2991c0 100644
      if not os.path.isdir(sysroot):
          raise RuntimeError(
              f'{sysroot} not found.  Run `tools/rust/build_rust.py` first.'
+diff --git a/tools/rust/config.toml.template b/tools/rust/config.toml.template
+index c9fd135..94abc78 100644
+--- a/tools/rust/config.toml.template
++++ b/tools/rust/config.toml.template
+@@ -85,6 +85,16 @@ cxx = "$LLVM_BIN/clang++"
+ linker = "$LLVM_BIN/clang"
+ jemalloc = true
+ 
++[target.aarch64-unknown-linux-gnu]
++llvm-config = "$LLVM_BIN/llvm-config"
++# TODO(danakj): We don't ship this in the clang toolchain package.
++# ranlib = "$LLVM_BIN/llvm-ranlib"
++ar = "$LLVM_BIN/llvm-ar"
++cc = "$LLVM_BIN/clang"
++cxx = "$LLVM_BIN/clang++"
++linker = "$LLVM_BIN/clang"
++jemalloc = true
++
+ [target.x86_64-unknown-linux-gnu]
+ llvm-config = "$LLVM_BIN/llvm-config"
+ # TODO(danakj): We don't ship this in the clang toolchain package.
