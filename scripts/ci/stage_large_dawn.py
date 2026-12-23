@@ -32,19 +32,26 @@ SPLIT_FINAL = False
 OBJECT = re.compile(b"[0-9a-f]{40}")
 
 def set_profile(name):
-    global PIN, REMOTE, EXPECTED, RELPATH, SLUG, PACK_LIMIT, META_LIMIT, SPLIT_FINAL
+    global PIN, REMOTE, EXPECTED, RELPATH, SLUG, PACK_LIMIT, META_LIMIT, SPLIT_FINAL, MAX_CHUNK_BYTES
     if name == "dawn":
         return
-    if name in {"hunspell", "wasm-corpus", "tflite"}:
+    if name in {"hunspell", "wasm-corpus", "tflite", "catapult", "litert", "jetstream-main", "jetstream-v3"}:
         profile = {
             "hunspell": ("00f6e69c905b30fdf701cdcef6a517582d7e0028", "https://chromium.googlesource.com/chromium/deps/hunspell_dictionaries.git", (291051297, 243, 22310721, 0), "third_party/hunspell_dictionaries", 80, 96),
             "wasm-corpus": ("1df5e50a45db9518a56ebb42cb020a94a090258b", "https://chromium.googlesource.com/v8/fuzzer_wasm_corpus.git", (10908530, 53876, 19809, 0), "testing/libfuzzer/fuzzers/wasm_corpus", 8, 24),
             "tflite": ("961c96e7a721bed97b432b220c91ee567532dd58", "https://chromium.googlesource.com/external/github.com/tensorflow/tensorflow.git", (560321097, 37654, 10349765, 0), "third_party/tflite/src", 128, 160),
+            "catapult": ("41561ed5d95bf57917114f37e1523b33c4e031f1", "https://chromium.googlesource.com/catapult.git", (589589078, 8210, 54370856, 1), "third_party/catapult", 192, 224),
+            "litert": ("38461529489d6cfb20b152694f05c41d9a566d3e", "https://chromium.googlesource.com/external/github.com/google-ai-edge/LiteRT.git", (359233335, 8057, 49606528, 1), "third_party/litert/src", 160, 192),
+            "jetstream-main": ("5fb9b4915f47792e6368d54d79ba3ba85e5600cc", "https://chromium.googlesource.com/external/github.com/WebKit/JetStream.git", (485794303, 962, 67370488, 0), "third_party/jetstream/main", 192, 224),
+            "jetstream-v3": ("06785cf861ac44855f168cbbe829278c2802e6de", "https://chromium.googlesource.com/external/github.com/WebKit/JetStream.git", (485754699, 960, 67370488, 0), "third_party/jetstream/v3.0", 192, 224),
         }[name]
         PIN, REMOTE, EXPECTED, RELPATH, pack_mib, meta_mib = profile
         SLUG = name
         PACK_LIMIT, META_LIMIT = pack_mib * MIB, meta_mib * MIB
         SPLIT_FINAL = True
+        # JetStream alone has an independently measured 67,370,488-byte blob.
+        # Keep the rate/entry limits unchanged; all other profiles remain 64 MiB.
+        MAX_CHUNK_BYTES = 65 * MIB if name in {"jetstream-main", "jetstream-v3"} else 64 * MIB
         return
     if name != "devtools":
         raise ValueError("Unknown measured large checkout")
@@ -127,6 +134,8 @@ def groups(entries):
     current = []
     data = 0
     for entry in entries:
+        if entry.size > MAX_CHUNK_BYTES:
+            raise ValueError("A single blob exceeds the reviewed per-group bound")
         if current and (data + entry.size > MAX_CHUNK_BYTES or len(current) >= MAX_CHUNK_FILES):
             yield current
             current, data = [], 0
