@@ -25,6 +25,15 @@ on:
           - ots-medium
           - staged-ots
           - staged-expat
+          - staged-crossbench-web-tests
+          - staged-xnnpack
+          - staged-nearby
+          - staged-glslang
+          - staged-libphonenumber
+          - staged-llvm-libc
+          - staged-spirv-tools
+          - staged-vulkan-validation
+          - staged-oak
           - staged-quiche
           - staged-pdfium
           - staged-libaom
@@ -120,6 +129,15 @@ jobs:
           mount_dev = root.stat().st_dev
           base_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOATIME
           batches = {
+              "staged-crossbench-web-tests": ("src/third_party/crossbench-web-tests",),
+              "staged-xnnpack": ("src/third_party/xnnpack/src",),
+              "staged-nearby": ("src/third_party/nearby/src",),
+              "staged-glslang": ("src/third_party/glslang/src",),
+              "staged-libphonenumber": ("src/third_party/libphonenumber/src",),
+              "staged-llvm-libc": ("src/third_party/llvm-libc/src",),
+              "staged-spirv-tools": ("src/third_party/spirv-tools/src",),
+              "staged-vulkan-validation": ("src/third_party/vulkan-validation-layers/src",),
+              "staged-oak": ("src/third_party/oak/src",),
               "staged-quiche": ("src/net/third_party/quiche/src",),
               "staged-pdfium": ("src/third_party/pdfium",),
               "staged-libaom": ("src/third_party/libaom/source/libaom",),
@@ -168,6 +186,15 @@ jobs:
           candidates = batches[batch_name]
           # Hosted runs 51224227723, 51226005609 51227302026, 51227738026 and 51229177159 verified the exact pinned full trees.
           profiles = {
+              "staged-crossbench-web-tests": (77, 79400666, 785, 11682032, 155, "https://chromium.googlesource.com/chromium/web-tests.git", "41aa922b8818757d52e50e37e7f27fbfd116c566"),
+              "staged-xnnpack": (15, 164373802, 12715, 1505953, 176, "https://chromium.googlesource.com/external/github.com/google/XNNPACK.git", "82be86388c131862c3673c177d9dbcd5d3e3844d"),
+              "staged-nearby": (11, 105310895, 3065, 7271844, 116, "https://chromium.googlesource.com/external/github.com/google/nearby-connections.git", "0bad8b0c9877f92eeeb550654f1ea51a71a085e4"),
+              "staged-glslang": (6, 46982067, 3833, 1551849, 55, "https://chromium.googlesource.com/external/github.com/KhronosGroup/glslang", "44ef7454512e80d5927d7e6695d490cb69aae2b6"),
+              "staged-libphonenumber": (15, 100249685, 3761, 28263671, 115, "https://chromium.googlesource.com/external/libphonenumber.git", "981600cc587fb87483ad294a61daa187afc64b2c"),
+              "staged-llvm-libc": (49, 98720268, 9266, 24904230, 149, "https://chromium.googlesource.com/external/github.com/llvm/llvm-project/libc.git", "885e2a900ba002ef0ba7b4757da90b0f3aa309e8"),
+              "staged-spirv-tools": (6, 26952586, 1756, 790649, 34, "https://chromium.googlesource.com/external/github.com/KhronosGroup/SPIRV-Tools", "b570f00a782a7bf4006964e8284dd8c10c4c549b"),
+              "staged-vulkan-validation": (10, 60666818, 1033, 8325536, 72, "https://chromium.googlesource.com/external/github.com/KhronosGroup/Vulkan-ValidationLayers", "ec186873b9c2948b7a00434d6e51940da954438e"),
+              "staged-oak": (21, 89210984, 2188, 29203728, 109, "https://chromium.googlesource.com/external/github.com/project-oak/oak.git", "5e3b64f6ac085e32e9c06b4ca2085a0f5dfa9896"),
               "staged-quiche": (5, 21240852, 1818, 902167, 27, "https://quiche.googlesource.com/quiche.git", "ac027f3065b8dcdf268386040785a5dc759f79a9"),
               "staged-pdfium": (12, 39293660, 5251, 3437260, 52, "https://pdfium.googlesource.com/pdfium.git", "0e1e2a6f7b72d979f6771d922c61c3c52323632a"),
               "staged-libaom": (9, 39071195, 1520, 1169179, 48, "https://aomedia.googlesource.com/aom.git", "2187a67588dff3fff499bed8068de15229b5327e"),
@@ -432,7 +459,7 @@ jobs:
                           if payload_bytes > (measured[1] if measured else 24 * mib) or file_count > (measured[2] if measured else 10000):
                               raise ValueError("staged tree exceeds this recovery batch budget")
                       print(f"stage=dependency-tree-size path={name} bytes={payload_bytes} files={file_count} nested_gitlinks={nested}", flush=True)
-                      expected_nested = {"staged-angle": 77, "staged-openscreen": 25, "staged-breakpad": 2}.get(batch_name, 0)
+                      expected_nested = {"staged-angle": 77, "staged-openscreen": 25, "staged-breakpad": 2, "staged-crossbench-web-tests": 2, "staged-nearby": 9}.get(batch_name, 0)
                       if measured and ((payload_bytes, file_count, largest) != measured[1:4] or nested != expected_nested):
                           raise ValueError("Fetched tree differs from hosted size receipt")
                       git("checkout", "-q", "--detach", pin, timeout=20 if measured else 5)
