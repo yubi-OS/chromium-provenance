@@ -1,0 +1,145 @@
+name: Chromium pinned dependency manifest
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chromium-high-mem
+  cancel-in-progress: false
+
+env:
+  BUILD_ROOT: /mnt/extended/chromium-build
+  GIT_OPTIONAL_LOCKS: '0'
+  DEPOT_TOOLS_UPDATE: '0'
+
+jobs:
+  pinned-manifest:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 3
+    steps:
+      - name: Resolve exact Git, package, and recursive DEPS metadata without syncing
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+        run: |
+          set -euo pipefail
+          test "$ACTUAL_RUNNER" = ubuntu
+          root=$(realpath -e -- "$BUILD_ROOT")
+          test "$root" = /srv/chromium-ci/chromium-build
+          test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$root")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          test -d "$root/src" && test ! -L "$root/src"
+          test "$(git -C "$root/src" rev-parse --verify HEAD)" = 320e043c27115e490236803d38a3bac84239eff5
+          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          boot=$(cat /proc/sys/kernel/random/boot_id)
+          printf '%s boot=%s stage=manifest-preflight\n' "$(date -u +%FT%TZ)" "$boot"
+          test -f "$root/.gclient" && test ! -L "$root/.gclient"
+          test -d "$root/depot_tools" && test ! -L "$root/depot_tools"
+          test -f "$root/src/DEPS" && test ! -L "$root/src/DEPS"
+          test "$(git hash-object --no-filters -- "$root/src/DEPS")" = 28fd564cb21d0747a8b448ce59fb72045f32912d
+          for pair in gclient.py:dac8d4bed3fd8ba11ac8a54de18600d41e221a13 gclient_eval.py:52ab4cf9610c9739c2f25a257dea3677c0213d83; do
+            path="$root/depot_tools/${pair%%:*}"
+            test -f "$path" && test ! -L "$path"
+            test "$(git hash-object --no-filters -- "$path")" = "${pair#*:}"
+          done
+          export DEPOT_TOOLS_METRICS=0 DEPOT_TOOLS_COLLECT_METRICS=0
+          timeout --kill-after=3s 20s nice -n 19 ionice -c3 python3 -I -B - "$root" <<'PY'
+          import os
+          import re
+          import sys
+          import tempfile
+          from collections import Counter
+          from pathlib import Path
+          from urllib.parse import urlsplit
+
+          root = Path(sys.argv[1])
+          tempfile.tempdir = "/dev/shm"
+          os.chdir(root)
+          sys.path.insert(0, str(root / "depot_tools"))
+          sha = re.compile(r"[0-9a-f]{40}")
+          path_pattern = re.compile(r"[A-Za-z0-9_./+-]+")
+          public_hosts = re.compile(r"(?:[a-z0-9-]+\.)*googlesource\.com|github\.com")
+
+          def read_only(event, args):
+              if event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+                  raise PermissionError("DEPS manifest disallows writes")
+              if event.startswith(("socket.", "subprocess.", "os.exec", "os.spawn")):
+                  raise PermissionError("DEPS manifest disallows network and subprocesses")
+              if event in {"os.system", "os.remove", "os.rename", "os.mkdir", "os.rmdir", "os.symlink", "os.link", "os.chmod", "os.chown", "os.utime", "os.truncate", "os.posix_spawn", "os.fork", "os.forkpty"}:
+                  raise PermissionError("DEPS manifest disallows mutations and process creation")
+
+          sys.addaudithook(read_only)
+          import gclient
+
+          def safe_path(value):
+              return (isinstance(value, str) and len(value) <= 256 and bool(path_pattern.fullmatch(value))
+                      and not value.startswith("/") and not any(p in {"", ".", "..", ".git"} for p in value.split("/")))
+
+          def no_scm(*args, **kwargs):
+              raise RuntimeError("SCM operations disabled in manifest mode")
+
+          def collect(client, command, args):
+              if command != "update" or args:
+                  raise RuntimeError("Unexpected gclient dispatch")
+              (solution,) = client.dependencies
+              if (solution.name != "src" or solution.managed or solution.deps_file != "DEPS"
+                      or solution.url != "https://chromium.googlesource.com/chromium/src.git"):
+                  raise RuntimeError("Unexpected configured solution")
+              solution.ParseDepsFile(read_submodule_state=False)
+              if not solution.deps_parsed or solution.git_dependencies_state != "SYNC":
+                  raise RuntimeError("Unexpected solution dependency mode")
+              counts = Counter()
+              seen = set()
+              recursive = solution.recursedeps
+              if len(recursive) > 128:
+                  raise RuntimeError("Unexpected recursion metadata size")
+              for path in sorted(recursive):
+                  if not safe_path(path):
+                      raise RuntimeError("Unsafe recursive dependency path")
+                  print(f"stage=manifest-recursive path={path}", flush=True)
+              for dep in solution.dependencies:
+                  if not dep.should_process:
+                      continue
+                  if isinstance(dep, gclient.GitDependency):
+                      path = dep.name
+                      raw = dep.url or ""
+                      url, _, pin = raw.rpartition("@")
+                      parsed = urlsplit(url)
+                      if (not safe_path(path) or path in seen or not sha.fullmatch(pin)
+                              or parsed.scheme != "https" or not public_hosts.fullmatch(parsed.netloc)
+                              or not parsed.path.startswith("/") or not safe_path(parsed.path[1:])
+                              or parsed.query or parsed.fragment or len(url) > 340):
+                          print("stage=manifest-git-review-required", flush=True)
+                          counts["git_review"] += 1
+                          continue
+                      seen.add(path)
+                      print(f"stage=manifest-git path={path} pin={pin} source={url}", flush=True)
+                      counts["git"] += 1
+                  elif isinstance(dep, gclient.CipdDependency):
+                      counts["cipd"] += 1
+                  elif isinstance(dep, gclient.GcsDependency):
+                      counts["gcs"] += 1
+                  else:
+                      counts["other"] += 1
+              if not 1 <= counts["git"] + counts["git_review"] <= 192:
+                  raise RuntimeError("Malformed Git plan")
+              print(f"stage=manifest-complete direct_git={counts['git']} review={counts['git_review']} "
+                    f"cipd_objects={counts['cipd']} gcs_objects={counts['gcs']} "
+                    f"other_objects={counts['other']} recursive={len(recursive)}", flush=True)
+              return 0
+
+          gclient.GitDependency.CreateSCM = no_scm
+          gclient.CipdDependency.CreateSCM = no_scm
+          gclient.GcsDependency.CreateSCM = no_scm
+          gclient.GClient.RunOnDeps = collect
+          rc = gclient.CMDsync(gclient.OptionParser(), ["--nohooks", "--noprehooks", "--no-history", "--jobs", "1"])
+          if rc != 0:
+              raise SystemExit("Pinned DEPS manifest did not complete")
+          PY
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          printf '%s boot=%s stage=manifest-verified\n' "$(date -u +%FT%TZ)" "$boot"
