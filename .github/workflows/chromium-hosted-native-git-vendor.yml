@@ -1,0 +1,126 @@
+name: Chromium hosted exact Git Cargo vendor
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  git-vendor:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Normalize pinned Rust Git dependency with exact beta Cargo
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          work=$(mktemp -d "${RUNNER_TEMP:?}/chromium-native-git.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir "$work/home" "$work/cargo"
+          export HOME="$work/home" CARGO_HOME="$work/cargo" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 RUSTC_BOOTSTRAP=1 CARGO_NET_RETRY=2 CARGO_HTTP_TIMEOUT=30
+          pin=208d929efe770996eb02cd3d2712623ea48b7646
+          repo="$work/rustc-perf"
+          git init -q --template= "$repo"
+          git -C "$repo" config gc.auto 0
+          timeout --kill-after=5s 180s python3 -I -B -c 'import os,resource,sys; resource.setrlimit(resource.RLIMIT_FSIZE,(268435456,268435456)); os.execvp(sys.argv[1],sys.argv[1:])' git -C "$repo" -c http.followRedirects=false fetch --depth=1 --no-tags --recurse-submodules=no https://github.com/rust-lang/rustc-perf.git "$pin"
+          test "$(git -C "$repo" rev-parse 'FETCH_HEAD^{commit}')" = "$pin"
+          git -C "$repo" -c checkout.workers=1 checkout --detach "$pin"
+          test "$(git -C "$repo" hash-object --no-filters -- Cargo.toml)" = 3e0b3e3ee1765662a69dd628ee4ff80cf01edd03
+          test "$(git -C "$repo" hash-object --no-filters -- Cargo.lock)" = 402649bd61b8c137c7b7650c95b1552d30f38b3c
+          python3 -I -B - "$work" <<'PY'
+          import hashlib,sys,tarfile,urllib.request
+          from pathlib import Path
+          work=Path(sys.argv[1]); url="https://static.rust-lang.org/dist/2026-09-29/cargo-beta-x86_64-unknown-linux-gnu.tar.xz"
+          expected="6ed534d029be58d7c0fcebaba581166fee81167de58806540d9d6ffb0f68836d"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): raise ValueError("Unexpected beta archive redirect")
+          archive=work/"cargo.tar.xz"; h=hashlib.sha256(); total=0
+          with urllib.request.build_opener(NoRedirect).open(url,timeout=25) as r,archive.open("xb") as f:
+              size=int(r.headers.get("Content-Length","-1"))
+              if r.status!=200 or not 0<size<=32*1024**2: raise ValueError("Beta cargo compressed size invalid")
+              for block in iter(lambda:r.read(262144),b""):
+                  total+=len(block)
+                  if total>size: raise ValueError("Beta cargo size exceeded")
+                  h.update(block);f.write(block)
+          if total!=size or h.hexdigest()!=expected: raise ValueError("Beta cargo checksum mismatch")
+          with tarfile.open(archive,"r:xz") as tar:
+              name="cargo-beta-x86_64-unknown-linux-gnu/cargo/bin/cargo"; m=tar.getmember(name)
+              if not m.isfile() or not 0<m.size<=64*1024**2: raise ValueError("Unexpected cargo executable")
+              src=tar.extractfile(m); p=work/"cargo-beta"
+              with p.open("xb") as out:
+                  for block in iter(lambda:src.read(262144),b""):out.write(block)
+              if p.stat().st_size!=m.size: raise ValueError("Short cargo extraction")
+              with p.open("rb") as f: header=f.read(20)
+              if header[:6]!=b"\x7fELF\x02\x01" or int.from_bytes(header[18:20],"little")!=62:raise ValueError("Wrong hosted cargo architecture")
+              p.chmod(0o755)
+          PY
+          "$work/cargo-beta" --version
+          cd "$repo"
+          test ! -e "$work/vendor"
+          timeout --kill-after=5s 720s "$work/cargo-beta" vendor --manifest-path Cargo.toml --locked --versioned-dirs "$work/vendor" > "$work/vendor-config.toml"
+          test "$(git hash-object --no-filters -- Cargo.lock)" = 402649bd61b8c137c7b7650c95b1552d30f38b3c
+          out="$RUNNER_TEMP/chromium-159-native-git-vendor"
+          mkdir "$out"
+          python3 -I -B - "$work" "$out" <<'PY'
+          import hashlib,json,os,stat,subprocess,sys,tarfile,tomllib
+          from pathlib import Path
+          work,out=map(Path,sys.argv[1:])
+          pin='db2c1ed9fbc0216e533db954cd249045c01c7406'
+          url='https://github.com/rust-lang/team'
+          git_source='git+'+url
+          lock=tomllib.loads((work/'rustc-perf/Cargo.lock').read_text())
+          actual={(p['name'],p['version'],p['source']) for p in lock['package'] if p.get('source','').startswith('git+')}
+          if actual!={('rust_team_data','1.0.0',git_source+'#'+pin)}:raise ValueError('Unexpected Git source lock')
+          matches=[]
+          for candidate in (work/'cargo/git/checkouts').glob('*/*'):
+              if not candidate.is_dir() or candidate.is_symlink(): continue
+              result=subprocess.run(['git','-C',str(candidate),'rev-parse','HEAD'],capture_output=True,text=True)
+              if result.returncode==0 and result.stdout.strip()==pin: matches.append(candidate)
+          if len(matches)!=1:raise ValueError('Exact Git checkout absent or ambiguous')
+          repo=matches[0]
+          def blob(path):
+              return subprocess.check_output(['git','-C',str(repo),'hash-object','--no-filters','--',path],text=True).strip()
+          if blob('Cargo.toml')!='d747c579ef42b53624fc5fb7bfe0678917e876d4' or blob('rust_team_data/Cargo.toml')!='077553269156f75cbd79e685b4f53c93c45b7faa':raise ValueError('Pinned Git manifests differ')
+          config=tomllib.loads((work/'vendor-config.toml').read_text())
+          sources=config['source']
+          matching=[(k,v) for k,v in sources.items() if isinstance(v,dict) and v.get('git')==url]
+          if len(matching)!=1:raise ValueError('Unexpected Cargo Git replacement')
+          name,entry=matching[0];replacement=entry.get('replace-with')
+          if set(entry)!={'git','replace-with'} or not replacement or Path(sources[replacement]['directory']).resolve()!=work/'vendor':raise ValueError('Source replacement differs')
+          candidates=[work/'vendor'/n for n in ('rust_team_data-1.0.0','rust_team_data') if (work/'vendor'/n).is_dir()]
+          if len(candidates)!=1 or candidates[0].is_symlink():raise ValueError('Normalized Git package missing or ambiguous')
+          root=candidates[0]
+          normalized=tomllib.loads((root/'Cargo.toml').read_text())['package']
+          if (normalized['name'],normalized['version'])!=('rust_team_data','1.0.0'):raise ValueError('Unexpected Cargo normalized package')
+          def digest(p):
+              with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          checksum=json.loads((root/'.cargo-checksum.json').read_text())
+          if checksum['package'] is not None:raise ValueError('Git package checksum not null')
+          names=set();total=0
+          with tarfile.open(out/'git-vendor.tar.xz','w:xz',format=tarfile.GNU_FORMAT,preset=4) as tar:
+              for p in sorted(root.rglob('*')):
+                  rel=p.relative_to(root).as_posix()
+                  st=p.lstat()
+                  if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):raise ValueError('Unsupported vendor file type')
+                  info=tar.gettarinfo(str(p),arcname='rust_team_data-1.0.0/'+rel);info.uid=info.gid=info.mtime=0;info.uname=info.gname=''
+                  if info.isfile():
+                      total+=info.size
+                      if total>64*1024**2:raise ValueError('Git output exceeds bound')
+                      if rel!='.cargo-checksum.json':
+                          if checksum['files'].get(rel)!=digest(p):raise ValueError('Git vendor file hash differs')
+                          names.add(rel)
+                      with p.open('rb') as f:tar.addfile(info,f)
+                  else:tar.addfile(info)
+          if names!=set(checksum['files']):raise ValueError('Git vendor file set differs')
+          archive=out/'git-vendor.tar.xz'
+          receipt={'rustc_perf': '208d929efe770996eb02cd3d2712623ea48b7646','lock_blob':'402649bd61b8c137c7b7650c95b1552d30f38b3c','source':git_source+'#'+pin,'cargo_source_key':name,'cargo_replacement':entry,'files':len(names)+1,'expanded_bytes':total,'compressed_bytes':archive.stat().st_size,'sha256':digest(archive)}
+          (out/'receipt.json').write_text(json.dumps(receipt,sort_keys=True)+'\n')
+          print('stage=native-git-vendor-verified '+json.dumps(receipt,sort_keys=True),flush=True)
+          PY
+      - name: Preserve only normalized public dependency as private artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: chromium-159-native-git-vendor
+          path: ${{ runner.temp }}/chromium-159-native-git-vendor/
+          if-no-files-found: error
+          retention-days: 7
