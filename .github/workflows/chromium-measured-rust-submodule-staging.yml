@@ -1,0 +1,74 @@
+name: Chromium measured Rust submodule staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'One exact Rust child of the staged unpatched base'
+        required: true
+        type: choice
+        options: [rust-library-backtrace, rust-src-doc-book, rust-src-doc-edition-guide, rust-src-doc-embedded-book, rust-src-doc-nomicon, rust-src-doc-reference, rust-src-doc-rust-by-example, rust-src-gcc, rust-src-llvm-project, rust-src-tools-cargo, rust-src-tools-enzyme, rust-src-tools-rustc-perf, rust-src-tpde]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chromium-high-mem
+  cancel-in-progress: false
+
+jobs:
+  stage-rust-submodule:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 11
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage next verified Rust submodule groups only
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PROFILE: ${{ inputs.profile }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          umask 022
+          test "$ACTUAL_RUNNER" = ubuntu
+          root=$(realpath -e -- /mnt/extended/chromium-build)
+          test "$root" = /srv/chromium-ci/chromium-build
+          src="$root/src"
+          case "$PROFILE" in
+            rust-library-backtrace) target="$src/third_party/rust-src/library/backtrace";;
+            rust-src-doc-book) target="$src/third_party/rust-src/src/doc/book";;
+            rust-src-doc-edition-guide) target="$src/third_party/rust-src/src/doc/edition-guide";;
+            rust-src-doc-embedded-book) target="$src/third_party/rust-src/src/doc/embedded-book";;
+            rust-src-doc-nomicon) target="$src/third_party/rust-src/src/doc/nomicon";;
+            rust-src-doc-reference) target="$src/third_party/rust-src/src/doc/reference";;
+            rust-src-doc-rust-by-example) target="$src/third_party/rust-src/src/doc/rust-by-example";;
+            rust-src-gcc) target="$src/third_party/rust-src/src/gcc";;
+            rust-src-llvm-project) target="$src/third_party/rust-src/src/llvm-project";;
+            rust-src-tools-cargo) target="$src/third_party/rust-src/src/tools/cargo";;
+            rust-src-tools-enzyme) target="$src/third_party/rust-src/src/tools/enzyme";;
+            rust-src-tools-rustc-perf) target="$src/third_party/rust-src/src/tools/rustc-perf";;
+            rust-src-tpde) target="$src/third_party/rust-src/src/tpde";;
+            *) exit 2;;
+          esac
+          test "$(realpath -m -- "$target")" = "$target"
+          test "$(realpath -e -- "$src/third_party")" = "$src/third_party"
+          test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$src/third_party")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+          test "$(git -C "$src" rev-parse --verify HEAD)" = 320e043c27115e490236803d38a3bac84239eff5
+          test "$(git hash-object --no-filters -- "$src/DEPS")" = 28fd564cb21d0747a8b448ce59fb72045f32912d
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          python3 -I -B -c 'import shutil,sys; assert all(shutil.disk_usage(p).free >= 4*1024**3 for p in sys.argv[1:])' /dev/shm "$root"
+          boot=$(cat /proc/sys/kernel/random/boot_id)
+          printf '%s boot=%s stage=rust-submodule-preflight\n' "$(date -u +%FT%TZ)" "$boot"
+          timeout --kill-after=10s 420s nice -n 19 ionice -c3 python3 -I -B scripts/ci/stage_large_dawn.py "$root" "$boot" "$PROFILE"
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          printf '%s boot=%s stage=rust-submodule-postflight\n' "$(date -u +%FT%TZ)" "$boot"
