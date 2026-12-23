@@ -110,7 +110,10 @@ jobs:
           import os
           import pathlib
           import sys
+          import tempfile
 
+          # trace_utils asks for a default temp dir at import; provide it without a trial write.
+          tempfile.tempdir = "/dev/shm"
           root = pathlib.Path(sys.argv[1])
           with (root / ".gclient").open("rt", encoding="utf-8") as f:
               config_text = f.read(262145)
