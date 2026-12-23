@@ -1,0 +1,216 @@
+name: Chromium pinned DevTools node modules staging
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: chromium-high-mem
+  cancel-in-progress: false
+
+jobs:
+  stage-devtools-node-modules:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 7
+    steps:
+      - name: Stage the exact DevTools npm tree on the approved SD volume
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+        run: |
+          set -euo pipefail
+          test "$ACTUAL_RUNNER" = ubuntu
+          root=$(realpath -e -- /mnt/extended/chromium-build)
+          test "$root" = /srv/chromium-ci/chromium-build
+          p="$root/src/third_party/devtools-frontend/src"
+          test "$(realpath -e -- "$p")" = "$p"
+          test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$p")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+          test "$(git -C "$root/src" rev-parse --verify HEAD)" = 320e043c27115e490236803d38a3bac84239eff5
+          test "$(git hash-object --no-filters -- "$root/src/DEPS")" = 28fd564cb21d0747a8b448ce59fb72045f32912d
+          test "$(git -C "$p" rev-parse --verify HEAD)" = 40da9a2f224cd64c35cc55d804891e70885339ba
+          test "$(git hash-object --no-filters -- "$p/DEPS")" = bf0100b16ec729bcbfb4697dbaf2def6462a99fd
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          boot=$(cat /proc/sys/kernel/random/boot_id)
+          printf '%s boot=%s stage=devtools-node-modules-preflight\n' "$(date -u +%FT%TZ)" "$boot"
+          timeout --kill-after=10s 280s nice -n 19 ionice -c3 python3 -I -B - "$p" "$boot" <<'PY'
+          import ctypes
+          import hashlib
+          import json
+          import os
+          import posixpath
+          import shutil
+          import stat
+          import sys
+          import tarfile
+          import tempfile
+          import time
+          import urllib.request
+          from pathlib import Path
+
+          MIB = 1024 * 1024
+          DIGEST = "c67f72622077f8d20a0d641e63f95772120577b846ace3e3d434db9f13188350"
+          GENERATION = "1792758257766269"
+          ARCHIVE_BYTES = 25471299
+          FILE_BYTES = 134390538
+          MEMBER_COUNT = 19307
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise ValueError("Redirect refused for the reviewed public object")
+
+          def verified_tar_members(archive):
+              members = archive.getmembers()
+              if len(members) != MEMBER_COUNT:
+                  raise ValueError("Archive member count differs from hosted receipt")
+              names = set()
+              total = 0
+              files = links = dirs = 0
+              for m in members:
+                  raw = m.name
+                  name = posixpath.normpath(raw)
+                  if not raw or len(raw) > 1024 or raw.startswith("/") or ".." in raw.split("/") or name in names:
+                      raise ValueError("Unsafe or duplicate devtools-node-modules member")
+                  names.add(name)
+                  if m.isfile():
+                      files += 1
+                      total += m.size
+                      if m.size < 0 or m.size > 9143423 or total > FILE_BYTES:
+                          raise ValueError("Archive file bounds exceeded")
+                  elif m.issym():
+                      links += 1
+                      target = posixpath.normpath(posixpath.join(posixpath.dirname(name) if m.issym() else "", m.linkname))
+                      if not m.linkname or m.linkname.startswith("/") or target == ".." or target.startswith("../"):
+                          raise ValueError("Archive link escapes the devtools-node-modules")
+                  elif m.isdir():
+                      dirs += 1
+                  else:
+                      raise ValueError("Unexpected archive metadata type")
+              if (files, links, dirs) != (17020, 32, 2255):
+                  raise ValueError("Archive type counts differ from hosted receipt")
+              if total != FILE_BYTES:
+                  raise ValueError("Expanded file bytes differ from hosted receipt")
+              return members
+
+          def has_typescript(directory):
+              path = directory / "typescript/package.json"
+              if path.is_symlink() or not path.is_file() or path.stat().st_size > MIB:
+                  return False
+              if not path.resolve(strict=True).is_relative_to(directory.resolve(strict=True)):
+                  return False
+              with path.open("rb") as stream:
+                  return json.load(stream).get("name") == "typescript"
+
+          def paced_copy(source, target):
+              seen = {}
+              sent = 0
+              start = time.monotonic()
+              def copy_file(path, destination):
+                  nonlocal sent
+                  info = os.stat(path, follow_symlinks=False)
+                  if not stat.S_ISREG(info.st_mode):
+                      raise ValueError("Nonregular payload in bounded copy")
+                  key = (info.st_dev, info.st_ino)
+                  if info.st_nlink > 1 and key in seen:
+                      os.link(seen[key], destination, follow_symlinks=False)
+                      return destination
+                  checksum = hashlib.sha256()
+                  with open(path, "rb") as reader, open(destination, "xb") as writer:
+                      for block in iter(lambda: reader.read(MIB // 4), b""):
+                          if sent + len(block) > FILE_BYTES:
+                              raise ValueError("SD payload exceeded verified bound")
+                          time.sleep(max(0, (sent + len(block)) / (3 * MIB) - (time.monotonic() - start)))
+                          if writer.write(block) != len(block):
+                              raise IOError("Short staged SD write")
+                          sent += len(block)
+                          checksum.update(block)
+                  with open(destination, "rb") as check:
+                      if hashlib.file_digest(check, "sha256").digest() != checksum.digest():
+                          raise IOError("Staged file readback mismatch")
+                  shutil.copystat(path, destination, follow_symlinks=False)
+                  if info.st_nlink > 1:
+                      seen[key] = destination
+                  return destination
+              shutil.copytree(source, target, symlinks=True, copy_function=copy_file)
+              for directory, dirs, files in os.walk(source, followlinks=False):
+                  for name in dirs + files:
+                      path = Path(directory) / name
+                      if path.is_symlink():
+                          other = target / path.relative_to(source)
+                          if not other.is_symlink() or os.readlink(path) != os.readlink(other):
+                              raise IOError("Staged symlink readback mismatch")
+              if sent != FILE_BYTES:
+                  raise ValueError("Paced devtools-node-modules payload length disagrees with archive")
+              return sent
+
+          def check_health(boot):
+              if (Path("/proc/sys/kernel/random/boot_id").read_text().strip() != boot
+                      or Path("/sys/fs/ext4/mmcblk0p1/errors_count").read_text().strip() != "0"):
+                  raise ValueError("Host health changed during devtools-node-modules staging")
+
+          def place_noreplace(source, destination):
+              libc = ctypes.CDLL(None, use_errno=True)
+              rename = libc.renameat2
+              rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+              rename.restype = ctypes.c_int
+              if rename(-100, os.fsencode(source), -100, os.fsencode(destination), 1) != 0:
+                  error = ctypes.get_errno()
+                  raise OSError(error, os.strerror(error), str(destination))
+
+          def main(parent, boot):
+              target = parent / "node_modules"
+              if os.path.lexists(target):
+                  raise ValueError("Existing devtools-node-modules path preserved; review rather than overwrite")
+              if any(shutil.disk_usage(path).free < 512 * MIB for path in (parent, Path("/dev/shm"))):
+                  raise ValueError("Insufficient measured scratch capacity")
+              url = ("https://storage.googleapis.com/download/storage/v1/b/chromium-nodejs/o/devtools-frontend%2F"
+                     + DIGEST + "?alt=media&generation=" + GENERATION)
+              check_health(boot)
+              with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="chromium-devtools-node-modules-") as ram:
+                  ram = Path(ram)
+                  pkg = ram / "archive"
+                  root = ram / "unpacked"
+                  root.mkdir(mode=0o700)
+                  h = hashlib.sha256()
+                  total = 0
+                  with urllib.request.build_opener(NoRedirect).open(url, timeout=25) as r, pkg.open("xb") as out:
+                      if r.status != 200 or int(r.headers.get("Content-Length", "-1")) != ARCHIVE_BYTES:
+                          raise ValueError("Pinned compressed length differs")
+                      gen = r.headers.get("x-goog-generation")
+                      if gen is not None and gen != GENERATION:
+                          raise ValueError("Unexpected package generation")
+                      for block in iter(lambda: r.read(MIB // 4), b""):
+                          total += len(block)
+                          if total > ARCHIVE_BYTES:
+                              raise ValueError("Pinned archive download bound exceeded")
+                          h.update(block)
+                          out.write(block)
+                  if total != ARCHIVE_BYTES or h.hexdigest() != DIGEST:
+                      raise ValueError("Pinned compressed checksum or size differs")
+                  print(f"stage=devtools-node-modules-archive-verified generation={GENERATION} bytes={total}", flush=True)
+                  with tarfile.open(pkg, mode="r:*") as archive:
+                      members = verified_tar_members(archive)
+                      archive.extractall(root, members=members, filter="data")
+                  if not has_typescript(root):
+                      raise ValueError("Expected TypeScript package sentinel not found in verified archive")
+                  check_health(boot)
+                  with tempfile.TemporaryDirectory(dir=parent, prefix=".devtools-node-modules-staged-") as scratch:
+                      staged = Path(scratch) / "ready"
+                      sent = paced_copy(root, staged)
+                      if not has_typescript(staged):
+                          raise ValueError("Expected TypeScript package sentinel absent after paced copy")
+                      check_health(boot)
+                      place_noreplace(staged, target)
+                      if not has_typescript(target):
+                          raise ValueError("Expected TypeScript package sentinel absent after atomic placement")
+                      print(f"stage=devtools-node-modules-placed-and-verified path={target.name} bytes={sent}", flush=True)
+
+          if __name__ == "__main__":
+              main(Path(sys.argv[1]), sys.argv[2])
+          PY
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          printf '%s boot=%s stage=devtools-node-modules-postflight\n' "$(date -u +%FT%TZ)" "$boot"
