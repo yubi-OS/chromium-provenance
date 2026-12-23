@@ -2,6 +2,15 @@ name: Chromium pinned dependency manifest
 
 on:
   workflow_dispatch:
+    inputs:
+      scope:
+        description: 'Read root manifest or also parse the installed ANGLE child'
+        required: true
+        type: choice
+        default: root
+        options:
+          - root
+          - angle
 
 permissions:
   contents: read
@@ -25,6 +34,7 @@ jobs:
         shell: bash
         env:
           ACTUAL_RUNNER: ${{ runner.name }}
+          MANIFEST_SCOPE: ${{ inputs.scope }}
         run: |
           set -euo pipefail
           test "$ACTUAL_RUNNER" = ubuntu
@@ -46,6 +56,16 @@ jobs:
             test -f "$path" && test ! -L "$path"
             test "$(git hash-object --no-filters -- "$path")" = "${pair#*:}"
           done
+          if [ "$MANIFEST_SCOPE" = angle ]; then
+            child="$root/src/third_party/angle"
+            test "$(realpath -e -- "$child")" = "$child" && test -d "$child/.git" && test ! -L "$child/.git"
+            test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$child")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+            test -f "$child/DEPS" && test ! -L "$child/DEPS"
+            test "$(git -C "$child" rev-parse --verify HEAD)" = a7c669049dfa4981aa817c3132148d7e765645e2
+            test "$(git hash-object --no-filters -- "$child/DEPS")" = ba604f6dcb9287041e3daaf689d7a24879062f41
+          elif [ "$MANIFEST_SCOPE" != root ]; then
+            exit 1
+          fi
           export DEPOT_TOOLS_METRICS=0 DEPOT_TOOLS_COLLECT_METRICS=0
           timeout --kill-after=3s 20s nice -n 19 ionice -c3 python3 -I -B - "$root" <<'PY'
           import os
@@ -94,6 +114,8 @@ jobs:
                   raise RuntimeError("Unexpected solution dependency mode")
               counts = Counter()
               seen = set()
+              angle = None
+              active_git = {}
               recursive = solution.recursedeps
               if len(recursive) > 128:
                   raise RuntimeError("Unexpected recursion metadata size")
@@ -117,6 +139,9 @@ jobs:
                           counts["git_review"] += 1
                           continue
                       seen.add(path)
+                      active_git[path] = pin
+                      if path == "src/third_party/angle":
+                          angle = dep
                       print(f"stage=manifest-git path={path} pin={pin} source={url}", flush=True)
                       counts["git"] += 1
                   else:
@@ -126,6 +151,32 @@ jobs:
               print(f"stage=manifest-complete direct_git={counts['git']} review={counts['git_review']} "
                     "cipd_objects=not_evaluated gcs_objects=not_evaluated "
                     f"other_objects={counts['other']} recursive={len(recursive)}", flush=True)
+              if os.environ["MANIFEST_SCOPE"] == "angle":
+                  if (angle is None or not angle.should_recurse or angle.deps_file != "DEPS"
+                          or "src/third_party/angle" not in recursive):
+                      raise RuntimeError("Expected scoped ANGLE recursive DEPS input")
+                  angle.ParseDepsFile(read_submodule_state=False)
+                  if not angle.deps_parsed or angle.git_dependencies_state != "SYNC":
+                      raise RuntimeError("Unexpected ANGLE dependency mode")
+                  child_counts = Counter()
+                  for child in angle.dependencies:
+                      if not child.should_process or not isinstance(child, gclient.GitDependency):
+                          continue
+                      path = child.name
+                      url, _, pin = (child.url or "").rpartition("@")
+                      parsed = urlsplit(url)
+                      if (not safe_path(path) or not sha.fullmatch(pin) or parsed.scheme != "https"
+                              or not public_hosts.fullmatch(parsed.netloc) or not parsed.path.startswith("/")
+                              or not safe_path(parsed.path[1:]) or parsed.query or parsed.fragment):
+                          child_counts["review"] += 1
+                          continue
+                      disposition = ("parent_same_pin" if active_git.get(path) == pin else
+                                     "parent_different_pin" if path in active_git else
+                                     "child_only")
+                      child_counts[disposition] += 1
+                      print(f"stage=angle-child-git path={path} pin={pin} source={url} disposition={disposition}", flush=True)
+                  print("stage=angle-child-manifest " + " ".join(
+                        f"{key}={child_counts[key]}" for key in ("parent_same_pin", "parent_different_pin", "child_only", "review")), flush=True)
               return 0
 
           gclient.GitDependency.CreateSCM = no_scm
