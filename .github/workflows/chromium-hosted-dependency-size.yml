@@ -17,15 +17,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - dependency: harfbuzz
-            remote: https://chromium.googlesource.com/external/github.com/harfbuzz/harfbuzz.git
-            pin: 316e8022228475d7cf35c2b08f6acd5ebf93da57
-          - dependency: liblouis
-            remote: https://chromium.googlesource.com/external/liblouis-github.git
-            pin: 9700847afb92cb35969bdfcbbfbbb74b9c7b3376
-          - dependency: vulkan-headers
-            remote: https://chromium.googlesource.com/external/github.com/KhronosGroup/Vulkan-Headers
-            pin: 88487f687f3100ebe1d3559a8a34d971ee85b977
+          - dependency: openh264rs
+            remote: https://chromium.googlesource.com/chromium/third_party/openh264rs.git
+            pin: 2449f95940a399df7dc6369b71341b7588dfda8c
+          - dependency: angle
+            remote: https://chromium.googlesource.com/angle/angle.git
+            pin: a7c669049dfa4981aa817c3132148d7e765645e2
+          - dependency: icu
+            remote: https://chromium.googlesource.com/chromium/deps/icu.git
+            pin: d3c612f4414600bd06a68db89944df130b5bc248
+          - dependency: v8
+            remote: https://chromium.googlesource.com/v8/v8.git
+            pin: ac27cdef9f6b34eb0df0842974001cc4fcca4dbc
     steps:
       - name: Measure the exact pinned pack and tree without checkout
         shell: bash
@@ -46,8 +49,8 @@ jobs:
           git -C "$work/objects.git" config gc.auto 0
           git -C "$work/objects.git" config fetch.unpackLimit 1
           git -C "$work/objects.git" config pack.threads 1
-          printf 'stage=dependency-size-fetch-start name=%s pin=%s max_pack_bytes=67108864\n' "$DEPENDENCY" "$pin"
-          timeout --kill-after=5s 60s python3 -I -B -c 'import os,resource,sys; resource.setrlimit(resource.RLIMIT_FSIZE,(67108864,67108864)); os.execvp(sys.argv[1],sys.argv[1:])' git -C "$work/objects.git" -c http.followRedirects=false -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=20 fetch --progress --depth=1 --no-tags "$remote" "$pin"
+          printf 'stage=dependency-size-fetch-start name=%s pin=%s max_pack_bytes=134217728\n' "$DEPENDENCY" "$pin"
+          timeout --kill-after=5s 60s python3 -I -B -c 'import os,resource,sys; resource.setrlimit(resource.RLIMIT_FSIZE,(134217728,134217728)); os.execvp(sys.argv[1],sys.argv[1:])' git -C "$work/objects.git" -c http.followRedirects=false -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=20 fetch --progress --depth=1 --no-tags "$remote" "$pin"
           test "$(git -C "$work/objects.git" rev-parse --verify 'FETCH_HEAD^{commit}')" = "$pin"
           git -C "$work/objects.git" ls-tree -r -l -z "$pin" > "$work/tree"
           python3 -I -B - "$work" "$pin" "$DEPENDENCY" <<'PY'
