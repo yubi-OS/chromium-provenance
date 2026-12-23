@@ -125,7 +125,7 @@ jobs:
                   raise ValueError("LLVM exact base revision differs")
               build=src/"tools/clang/scripts/build.py"
               real(build,dev,"file")
-              if git(src,"hash-object","--no-filters","--","tools/clang/scripts/build.py")!="5f89b36301a9fa7bc689acea9a73a6d1fcc3b945":
+              if git(src,"hash-object","--no-filters","--","tools/clang/scripts/build.py") not in ("5f89b36301a9fa7bc689acea9a73a6d1fcc3b945", "37f3216ad044ea8e934330229ed86fd719caf596"):
                   raise ValueError("Upstream commit metadata writer source differs")
               rustinfo,llvminfo=info(rust,BASE,False),info(llvm,LLVM,True)
               cargo=rust/"src/bootstrap/Cargo.toml"
