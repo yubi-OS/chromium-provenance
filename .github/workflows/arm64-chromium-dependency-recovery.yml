@@ -34,6 +34,13 @@ on:
           - staged-spirv-tools
           - staged-vulkan-validation
           - staged-oak
+          - staged-tools-pair
+          - staged-codec-docs-pair
+          - staged-graphics-pair
+          - staged-chromium-depot-tools
+          - staged-docs-website
+          - staged-webgpu-cts
+          - staged-webgl
           - staged-angle-rapidjson
           - staged-openscreen-buildtools
           - staged-openscreen-simple-dns
@@ -133,6 +140,7 @@ jobs:
           fi
           export DEPOT_TOOLS_METRICS=0 DEPOT_TOOLS_COLLECT_METRICS=0
           boot=$(cat /proc/sys/kernel/random/boot_id)
+          export RECOVERY_BOOT="$boot"
           printf '%s boot=%s stage=dependency-recovery-preflight\n' "$(date -u +%FT%TZ)" "$boot"
           work_budget=105
           if [[ "$DEPENDENCY_BATCH" == staged-* ]]; then
@@ -159,6 +167,10 @@ jobs:
           mount_dev = root.stat().st_dev
           base_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOATIME
           batches = {
+              "staged-chromium-depot-tools": ("src/third_party/depot_tools",),
+              "staged-docs-website": ("src/docs/website",),
+              "staged-webgpu-cts": ("src/third_party/webgpu-cts/src",),
+              "staged-webgl": ("src/third_party/webgl/src",),
               "staged-crossbench-web-tests": ("src/third_party/crossbench-web-tests",),
               "staged-xnnpack": ("src/third_party/xnnpack/src",),
               "staged-nearby": ("src/third_party/nearby/src",),
@@ -220,11 +232,19 @@ jobs:
                                  "src/third_party/ots/src"),
           }
           batch_name = os.getenv("DEPENDENCY_BATCH", "")
-          if batch_name not in batches:
+          measured_groups = {
+              "staged-tools-pair": ("staged-ffmpeg", "staged-chromium-depot-tools"),
+              "staged-codec-docs-pair": ("staged-openh264", "staged-docs-website"),
+              "staged-graphics-pair": ("staged-webgpu-cts", "staged-vulkan-validation"),
+          }
+          if batch_name not in batches and batch_name not in measured_groups:
               raise SystemExit("Unknown review batch")
-          candidates = batches[batch_name]
           # Hosted runs 51224227723, 51226005609 51227302026, 51227738026 and 51229177159 verified the exact pinned full trees.
           profiles = {
+              "staged-chromium-depot-tools": (4, 9050657, 894, 501967, 16, "https://chromium.googlesource.com/chromium/tools/depot_tools.git", "c4cdaeebba9b9ed92d041997317ffdbd042158ac"),
+              "staged-docs-website": (7, 14176680, 2846, 728789, 25, "https://chromium.googlesource.com/website.git", "d8303f620f61ba5c155466d46501d1c3e096c699"),
+              "staged-webgpu-cts": (9, 57812881, 1330, 5530040, 76, "https://chromium.googlesource.com/external/github.com/gpuweb/cts.git", "d116bcccd1833369fa3715a6df503c0dd9b0d7fa"),
+              "staged-webgl": (22, 88043881, 16005, 6220019, 123, "https://chromium.googlesource.com/external/khronosgroup/webgl.git", "714857a28445e8f5d8d6ae1c78498578009534d8"),
               "staged-angle-rapidjson": (3, 3513703, 313, 687491, 8, "https://chromium.googlesource.com/external/github.com/Tencent/rapidjson", "297637bc0a0f00dc504dbc1a47ebdaa577f8ae19"),
               "staged-openscreen-buildtools": (2, 241940, 85, 70935, 4, "https://chromium.googlesource.com/chromium/src/buildtools", "4277578aa9c45906e51ad33cac1a5a7ad5288010"),
               "staged-openscreen-simple-dns": (2, 455308, 132, 28451, 4, "https://chromium.googlesource.com/external/github.com/balliegojr/simple-dns.git", "5c7ec98798d7c9f7d76df7aa3bbe754913ff5159"),
@@ -274,7 +294,20 @@ jobs:
           }
           nested_rel = os.environ['NESTED_REL']
           nested_pin = os.environ['NESTED_PIN']
-          measured = profiles.get(batch_name)
+          group_members = measured_groups.get(batch_name, ())
+          if group_members:
+              if nested_rel or not 2 <= len(group_members) <= 3 or len(set(group_members)) != len(group_members):
+                  raise SystemExit("Invalid measured group membership")
+              if any(len(batches[k]) != 1 or k not in profiles for k in group_members):
+                  raise SystemExit("Group member needs exactly one measured path")
+              if sum(profiles[k][4] for k in group_members) > 160:
+                  raise SystemExit("Measured group exceeds aggregate SD copy budget")
+              route = {batches[k][0]: k for k in group_members}
+              if len(route) != len(group_members):
+                  raise SystemExit("Duplicate measured group path")
+          else:
+              route = {name: batch_name for name in batches[batch_name]}
+          candidates = tuple(route)
           mib = 1024 * 1024
 
           def pinned_plan():
@@ -419,7 +452,7 @@ jobs:
               shutil.copytree(source, destination, symlinks=True, copy_function=copy_one)
               return total
 
-          def restore(name, remote, pin):
+          def restore(name, remote, pin, profile_name, measured):
               parts = name.split("/")
               parent = os.open(root, base_flags)
               try:
@@ -524,7 +557,7 @@ jobs:
                           if payload_bytes > (measured[1] if measured else 24 * mib) or file_count > (measured[2] if measured else 10000):
                               raise ValueError("staged tree exceeds this recovery batch budget")
                       print(f"stage=dependency-tree-size path={name} bytes={payload_bytes} files={file_count} nested_gitlinks={nested}", flush=True)
-                      expected_nested = {"staged-angle": 77, "staged-angle-rapidjson": 1, "staged-openscreen-simple-dns": 1, "staged-openscreen": 25, "staged-breakpad": 2, "staged-crossbench-web-tests": 2, "staged-nearby": 9}.get(batch_name, 0)
+                      expected_nested = {"staged-angle": 77, "staged-angle-rapidjson": 1, "staged-openscreen-simple-dns": 1, "staged-openscreen": 25, "staged-breakpad": 2, "staged-crossbench-web-tests": 2, "staged-nearby": 9, "staged-webgl": 1}.get(profile_name, 0)
                       if measured and ((payload_bytes, file_count, largest) != measured[1:4] or nested != expected_nested):
                           raise ValueError("Fetched tree differs from hosted size receipt")
                       git("checkout", "-q", "--detach", pin, timeout=20 if measured else 5)
@@ -571,6 +604,11 @@ jobs:
                      "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
                      "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
                      "GIT_NO_LAZY_FETCH": "1", "GIT_LITERAL_PATHSPECS": "1"}
+          def check_health():
+              if (Path("/proc/sys/kernel/random/boot_id").read_text().strip() != os.environ["RECOVERY_BOOT"]
+                      or Path("/sys/fs/ext4/mmcblk0p1/errors_count").read_text().strip() != "0"):
+                  raise SystemExit("Runner health changed; no further dependencies dispatched in this batch")
+
           results = {}
           started = time.monotonic()
           for name in candidates:
@@ -578,6 +616,9 @@ jobs:
                   results[name] = 'deferred'
                   print(f"stage=dependency-deferred path={name} reason=batch_time_budget", flush=True)
                   continue
+              check_health()
+              profile_name = route[name]
+              measured = profiles.get(profile_name)
               try:
                   remote, pin = plan[name]
                   if measured and (remote, pin) != measured[5:]:
@@ -593,10 +634,11 @@ jobs:
                   if raw != f"160000 commit {pin}\t{path}\0".encode("ascii"):
                       raise ValueError("immutable owning tree independently disagrees with DEPS pin")
                   print(f"stage=dependency-pin-agreement path={name} pin={pin}", flush=True)
-                  results[name] = restore(name, remote, pin)
+                  results[name] = restore(name, remote, pin, profile_name, measured)
               except (OSError, ValueError, KeyError, subprocess.SubprocessError, SystemExit) as exc:
                   results[name] = "blocked"
                   print(f"stage=dependency-blocked path={name} reason={exc}", flush=True)
+              check_health()
           print("stage=small-batch-summary " + " ".join(k+"="+str(list(results.values()).count(k))
                 for k in ("recovered", "already", "blocked", "deferred")), flush=True)
           if "blocked" in results.values():
