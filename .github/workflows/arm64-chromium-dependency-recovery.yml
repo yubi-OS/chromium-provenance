@@ -34,6 +34,15 @@ on:
           - staged-spirv-tools
           - staged-vulkan-validation
           - staged-oak
+          - staged-benchmark-small-trio
+          - staged-benchmark-v3-pair
+          - staged-nearby-canvas-pair
+          - staged-speedometer-v2-1
+          - staged-speedometer-v3-0
+          - staged-speedometer-v3-1
+          - staged-jetstream-v2-2
+          - staged-speedometer-v2-0
+          - staged-speedometer-main
           - staged-tools-pair
           - staged-codec-docs-pair
           - staged-graphics-pair
@@ -167,6 +176,12 @@ jobs:
           mount_dev = root.stat().st_dev
           base_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOATIME
           batches = {
+              "staged-speedometer-v2-1": ("src/third_party/speedometer/v2.1",),
+              "staged-speedometer-v3-0": ("src/third_party/speedometer/v3.0",),
+              "staged-speedometer-v3-1": ("src/third_party/speedometer/v3.1",),
+              "staged-jetstream-v2-2": ("src/third_party/jetstream/v2.2",),
+              "staged-speedometer-v2-0": ("src/third_party/speedometer/v2.0",),
+              "staged-speedometer-main": ("src/third_party/speedometer/main",),
               "staged-chromium-depot-tools": ("src/third_party/depot_tools",),
               "staged-docs-website": ("src/docs/website",),
               "staged-webgpu-cts": ("src/third_party/webgpu-cts/src",),
@@ -233,6 +248,9 @@ jobs:
           }
           batch_name = os.getenv("DEPENDENCY_BATCH", "")
           measured_groups = {
+              "staged-benchmark-small-trio": ("staged-speedometer-v2-0", "staged-speedometer-v2-1", "staged-jetstream-v2-2"),
+              "staged-benchmark-v3-pair": ("staged-speedometer-v3-0", "staged-speedometer-v3-1"),
+              "staged-nearby-canvas-pair": ("staged-nearby", "staged-canvas-bench"),
               "staged-tools-pair": ("staged-ffmpeg", "staged-chromium-depot-tools"),
               "staged-codec-docs-pair": ("staged-openh264", "staged-docs-website"),
               "staged-graphics-pair": ("staged-webgpu-cts", "staged-vulkan-validation"),
@@ -241,6 +259,12 @@ jobs:
               raise SystemExit("Unknown review batch")
           # Hosted runs 51224227723, 51226005609 51227302026, 51227738026 and 51229177159 verified the exact pinned full trees.
           profiles = {
+              "staged-speedometer-v2-1": (6, 16044861, 566, 2142766, 25, "https://chromium.googlesource.com/external/github.com/WebKit/Speedometer.git", "8bf7946e39e47c875c00767177197aea5727e84a"),
+              "staged-speedometer-v3-0": (10, 61013581, 1118, 2845914, 78, "https://chromium.googlesource.com/external/github.com/WebKit/Speedometer.git", "8d67f28d0281ac4330f283495b7f48286654ad7d"),
+              "staged-speedometer-v3-1": (11, 61022359, 1118, 2845914, 78, "https://chromium.googlesource.com/external/github.com/WebKit/Speedometer.git", "1386415be8fef2f6b6bbdbe1828872471c5d802a"),
+              "staged-jetstream-v2-2": (14, 68657414, 485, 12210905, 90, "https://chromium.googlesource.com/external/github.com/WebKit/JetStream.git", "2145cedef4ca2777b792cb0059d3400ee2a6153c"),
+              "staged-speedometer-v2-0": (6, 16044433, 566, 2142766, 25, "https://chromium.googlesource.com/external/github.com/WebKit/Speedometer.git", "732af0dfe867f8815e662ac637357e55f285dbbb"),
+              "staged-speedometer-main": (41, 203164079, 2754, 2845914, 266, "https://chromium.googlesource.com/external/github.com/WebKit/Speedometer.git", "f866d2b077038bc85bea5edb7bff8e05cadef0b2"),
               "staged-chromium-depot-tools": (4, 9050657, 894, 501967, 16, "https://chromium.googlesource.com/chromium/tools/depot_tools.git", "c4cdaeebba9b9ed92d041997317ffdbd042158ac"),
               "staged-docs-website": (7, 14176680, 2846, 728789, 25, "https://chromium.googlesource.com/website.git", "d8303f620f61ba5c155466d46501d1c3e096c699"),
               "staged-webgpu-cts": (9, 57812881, 1330, 5530040, 76, "https://chromium.googlesource.com/external/github.com/gpuweb/cts.git", "d116bcccd1833369fa3715a6df503c0dd9b0d7fa"),
