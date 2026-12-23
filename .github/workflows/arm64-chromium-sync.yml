@@ -64,7 +64,7 @@ jobs:
           set -euo pipefail
           [ "$ACTUAL_RUNNER" = ubuntu ] || { echo '::error::Git probe requires runner ubuntu'; exit 1; }
           test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
-          [ "$(df -Pm /dev/shm | awk 'NR==2 {print $4}')" -ge 512 ]
+          python3 -I -B -c 'import os; s=os.statvfs("/dev/shm"); raise SystemExit(0 if s.f_bavail*s.f_frsize >= 512*1024**2 else "Not enough tmpfs space")'
           umask 077
           scratch=$(mktemp -d /dev/shm/chromium-cpu-features-probe.XXXXXXXX)
           trap 'rm -rf -- "$scratch"' EXIT
