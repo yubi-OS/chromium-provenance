@@ -159,6 +159,15 @@ sys.exit(0 if 'aarch64' in body or 'arm64' in body else 1)
 PY
 grep -q "ncursesw/linux-arm64\|aarch64" tools/rust/build_bindgen.py \
   || missing_fix+=("tools/rust/build_bindgen.py: FetchNcurseswLibrary() hardcodes linux-amd64 (linux-arm64 exists in CIPD)")
+python3 - <<'PY' || missing_fix+=("tools/rust/config.toml.template: ARM64 Linux must use pinned external LLVM")
+import string, tomllib
+from pathlib import Path
+t = string.Template(Path('tools/rust/config.toml.template').read_text())
+c = tomllib.loads(t.substitute(LLVM_BIN='/reviewed/llvm/bin', INSTALL_DIR='/reviewed/rust', PACKAGE_VERSION='test', CHANGELOG_SEEN=''))
+expected = c['target']['x86_64-unknown-linux-gnu']
+assert c['target']['aarch64-unknown-linux-gnu'] == expected
+assert expected['llvm-config'] == '/reviewed/llvm/bin/llvm-config'
+PY
 if [ "${#missing_fix[@]}" -gt 0 ]; then
   printf '::error::patched tree lacks aarch64 host-tool fix: %s\n' "${missing_fix[@]}" | tee -a "$LOG" >&2
   die "the native toolchain cannot build on aarch64 without these fixes; see patches/README.md"
