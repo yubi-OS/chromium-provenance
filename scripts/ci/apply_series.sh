@@ -1,34 +1,32 @@
 #!/usr/bin/env bash
-# Bring the Chromium working tree to exactly "pin + patch series", strictly and
-# with minimal file churn.
-#
+# Stage the pinned patch series in scratch Git metadata, then apply only its
+# reviewed paths. Never rewrite unknown bytes or scan/reset unrelated work.
 # Usage: apply_series.sh <src dir> <pinned sha> <evidence dir> <patch>...
-#        (patches in application order)
-#
-# 1. Apply every patch, in order, into a scratch index seeded from the pinned
-#    commit (`git apply --cached`), so patch N sees the result of patches 1..N-1.
-#    Any patch that fails stops the run and is named. (Passing the whole series
-#    to one `git apply --check` call does not chain: a later patch that touches
-#    a file an earlier patch changed is checked against the unpatched file and
-#    fails, which the old workflow then misread as "already applied".)
-# 2. The scratch index yields the expected tree T. For every path the series
-#    touches, compare the working tree with T and rewrite only the paths that
-#    differ (0 rewrites = already applied, no mtime churn, no ninja rebuild).
-# 3. Tracked files outside the series that differ from the pin are reset to the
-#    pin (with a warning listing them).
-# 4. Verify the working tree now matches T on every touched path.
-#
-# Exit 1 on any failure; never ignores a failed apply.
 set -euo pipefail
 
 src=$1; pin=$2; ev=$3; shift 3
 [ "$#" -gt 0 ] || { echo "::error::no patches given"; exit 1; }
 mkdir -p "$ev"
+ev=$(realpath -e -- "$ev")
 cd "$src"
-
-tmp_index=$(mktemp)
-trap 'rm -f "$tmp_index" "$tmp_index.lock"' EXIT
-gi() { GIT_INDEX_FILE="$tmp_index" git "$@"; }
+[ "$(git rev-parse --verify HEAD)" = "$pin" ] || { echo "::error::HEAD differs from pinned checkout"; exit 1; }
+objects=$(git rev-parse --path-format=absolute --git-path objects)
+[ "$objects" = "$(pwd -P)/.git/objects" ] && [ -d "$objects" ] && [ ! -L "$objects" ] || {
+  echo "::error::unexpected Git object directory"; exit 1;
+}
+scratch=$(mktemp -d)
+pending=
+cleanup() {
+  if [ -n "$pending" ]; then rm -f -- "$pending/value"; rmdir -- "$pending" 2>/dev/null || true; fi
+  rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+mkdir "$scratch/objects"
+gi() {
+  GIT_INDEX_FILE="$scratch/index" GIT_OBJECT_DIRECTORY="$scratch/objects" \
+    GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects" GIT_OPTIONAL_LOCKS=0 \
+    git --literal-pathspecs -c core.splitIndex=false "$@"
+}
 
 gi read-tree "$pin"
 n=0
@@ -36,90 +34,105 @@ for p in "$@"; do
   n=$((n + 1))
   if ! gi apply --cached --whitespace=nowarn "$p" 2>"$ev/patch-error.txt"; then
     cat "$ev/patch-error.txt" >&2
-    echo "::error::patch $n/$# $(basename "$p") does not apply on top of the previous patches at $pin"
+    echo "::error::patch $n/$# $(basename "$p") would not apply at $pin"
     exit 1
   fi
 done
-rm -f "$ev/patch-error.txt"
 expected=$(gi write-tree)
-echo "expected tree after $# patches: $expected" | tee "$ev/patch-state.txt"
-
-# Paths the series adds, modifies or deletes.
-mapfile -t touched < <(git -c core.quotepath=off diff --name-only --no-renames "$pin" "$expected")
+printf 'expected tree after %s patches: %s\n' "$#" "$expected" | tee "$ev/patch-state.txt"
+gi diff --no-ext-diff --name-only -z --no-renames "$pin" "$expected" -- > "$scratch/touched"
+mapfile -d '' -t touched < "$scratch/touched"
+[ "${#touched[@]}" -le 256 ] || { echo "::error::overlay path count exceeds review bound"; exit 1; }
 printf '%s\n' "${touched[@]}" > "$ev/patch-touched-paths.txt"
 
-blob_of() {  # blob_of <tree> <path> -> "<mode> <sha>" or empty
-  git ls-tree "$1" -- "$2" | awk '{print $1, $3}'
-}
-work_sha() {  # work_sha <path> -> blob sha of the working-tree file, or empty
-  if [ -L "$1" ]; then printf '%s' "$(readlink "$1")" | git hash-object --stdin
-  elif [ -f "$1" ]; then git hash-object --no-filters -- "$1"
-  fi
-}
-work_mode() {
-  if [ -L "$1" ]; then echo 120000
-  elif [ -x "$1" ]; then echo 100755
-  else echo 100644
-  fi
-}
-mismatched() {  # prints touched paths whose working-tree state differs from the expected tree
-  local f want have
-  for f in "${touched[@]}"; do
-    want=$(blob_of "$expected" "$f")
-    if [ -z "$want" ]; then
-      { [ -e "$f" ] || [ -L "$f" ]; } && echo "$f"
-    else
-      have="$(work_mode "$f") $(work_sha "$f")"
-      [ "$have" = "$want" ] || echo "$f"
-    fi
+blob_of() { gi ls-tree "$1" -- "$2" | awk '$2=="blob" {print $1, $3}'; }
+
+safe_parents() {
+  local value=$1 next=
+  local -a pieces
+  IFS=/ read -r -a pieces <<< "$value"
+  for part in "${pieces[@]}"; do
+    [ -n "$part" ] && [ "$part" != . ] && [ "$part" != .. ] && [ "$part" != .git ] || return 1
+    if [ -n "$next" ]; then next="$next/$part"; else next="$part"; fi
+    if [ "$next" = "$value" ]; then break; fi
+    [ ! -L "$next" ] || return 1
+    if [ -e "$next" ] && [ ! -d "$next" ]; then return 1; fi
   done
 }
-
-mapfile -t todo < <(mismatched)
-foreign=()
-for f in "${todo[@]}"; do
-  pinned=$(blob_of "$pin" "$f")
-  have=""
-  { [ -e "$f" ] || [ -L "$f" ]; } && have="$(work_mode "$f") $(work_sha "$f")"
-  # Neither the pinned nor the patched content: a local edit about to be overwritten.
-  [ "$have" = "$pinned" ] || foreign+=("$f")
-done
-
-for f in "${todo[@]}"; do
-  want=$(blob_of "$expected" "$f")
-  rm -f -- "$f"
-  [ -n "$want" ] || continue
-  mode=${want% *}; sha=${want#* }
-  mkdir -p -- "$(dirname -- "$f")"
-  if [ "$mode" = 120000 ]; then
-    ln -s -- "$(git cat-file blob "$sha")" "$f"
+state() {
+  local f=$1 mode sha
+  safe_parents "$f" || return 1
+  if [ -L "$f" ]; then
+    mode=120000
+    # Keep the raw link bytes, including a possible trailing newline.
+    sha=$(readlink -n -- "$f" | git hash-object --stdin) || return 1
+  elif [ -f "$f" ]; then
+    [ "$(stat -c %s -- "$f")" -le 33554432 ] || return 1
+    if [ -x "$f" ]; then mode=100755; else mode=100644; fi
+    sha=$(git hash-object --no-filters -- "$f") || return 1
+  elif [ -e "$f" ]; then
+    return 1
   else
-    git cat-file blob "$sha" > "$f"
-    [ "$mode" = 100755 ] && chmod 0755 "$f" || chmod 0644 "$f"
+    return 0
   fi
+  printf '%s %s' "$mode" "$sha"
+}
+
+todo=()
+foreign=()
+for f in "${touched[@]}"; do
+  [[ "$f" =~ ^[a-zA-Z0-9_./+-]+$ && "$f" != /* ]] || {
+    echo "::error::unsupported path in patch series"; exit 1;
+  }
+  pinned=$(blob_of "$pin" "$f")
+  want=$(blob_of "$expected" "$f")
+  if [ -z "$pinned$want" ] || ! have=$(state "$f"); then foreign+=("$f"); continue; fi
+  if [ "$have" = "$want" ]; then continue; fi
+  if [ "$have" = "$pinned" ]; then todo+=("$f"); else foreign+=("$f"); fi
 done
-
-# Tracked files the series does not touch must match the pin.
-mapfile -t stray < <(comm -23 <(git -c core.quotepath=off diff --name-only "$pin" | sort) <(printf '%s\n' "${touched[@]}" | sort))
-if [ "${#stray[@]}" -gt 0 ]; then
-  echo "::warning::resetting ${#stray[@]} tracked file(s) outside the series to $pin: ${stray[*]:0:20}"
-  git checkout -q "$pin" -- "${stray[@]}"
-fi
-
-mapfile -t left < <(mismatched)
-if [ "${#left[@]}" -gt 0 ]; then
-  echo "::error::working tree still differs from the expected tree: ${left[*]:0:20}"
+if [ "${#foreign[@]}" -ne 0 ]; then
+  printf '%s\n' "${foreign[@]}" > "$ev/patch-local-conflicts.txt"
+  echo "::error::Unexpected local content or unsafe type on ${#foreign[@]} overlay path(s); tree left untouched"
   exit 1
 fi
 
+for f in "${todo[@]}"; do
+  pinned=$(blob_of "$pin" "$f")
+  want=$(blob_of "$expected" "$f")
+  have=$(state "$f") && [ "$have" = "$pinned" ] || { echo "::error::Source changed during overlay staging: $f"; exit 1; }
+  if [ -z "$want" ]; then
+    rm -f -- "$f"
+    continue
+  fi
+  mode=${want% *}; sha=${want#* }
+  parent=$(dirname -- "$f")
+  mkdir -p -- "$parent"
+  pending=$(mktemp -d "$parent/.chromium-overlay.XXXXXXXX")
+  case "$mode" in
+    120000)
+      # Add a non-newline sentinel so command substitution keeps raw link bytes.
+      value=$(gi cat-file blob "$sha"; printf '\001')
+      ln -s -- "${value%$'\001'}" "$pending/value" ;;
+    100644|100755)
+      gi cat-file blob "$sha" > "$pending/value"
+      if [ "$mode" = 100755 ]; then chmod 0755 -- "$pending/value"; else chmod 0644 -- "$pending/value"; fi ;;
+    *) echo "::error::unsupported object mode: $mode"; exit 1 ;;
+  esac
+  have=$(state "$f") && [ "$have" = "$pinned" ] || { echo "::error::Source changed before replacement: $f"; exit 1; }
+  mv -Tf -- "$pending/value" "$f"
+  rmdir -- "$pending"
+  pending=
+done
+
+for f in "${touched[@]}"; do
+  have=$(state "$f") && [ "$have" = "$(blob_of "$expected" "$f")" ] || {
+    echo "::error::Overlay readback differs: $f"; exit 1;
+  }
+done
 {
-  echo "patches: $#"
-  echo "paths touched by the series: ${#touched[@]}"
-  echo "paths rewritten this run: ${#todo[@]}"
-  [ "${#todo[@]}" -eq 0 ] && echo "state: series already applied (no files written)"
-  [ "${#foreign[@]}" -gt 0 ] && echo "overwrote local edits: ${foreign[*]}"
-  echo "tracked files reset outside the series: ${#stray[@]}"
+  printf 'patches: %s\n' "$#"
+  printf 'paths touched by the series: %s\n' "${#touched[@]}"
+  printf 'paths rewritten this run: %s\n' "${#todo[@]}"
+  if [ "${#todo[@]}" -eq 0 ]; then echo 'state: series already applied (no files written)'; fi
+  echo 'unrelated paths: not read or changed'
 } | tee -a "$ev/patch-state.txt"
-if [ "${#foreign[@]}" -gt 0 ]; then
-  echo "::warning::overwrote ${#foreign[@]} locally edited file(s) with the patched content: ${foreign[*]:0:20}"
-fi
