@@ -6,7 +6,7 @@ on:
         description: Last complete vendor boot receipt (exact)
         required: true
         type: choice
-        options: ['aa49846e-ce6b-4bc0-8682-c7ffd3304e5f']
+        options: ['371184c5-8d60-4a26-ad83-a1d43bd74c15']
 permissions:
   contents: read
   actions: read
@@ -76,9 +76,9 @@ jobs:
           else:raise SystemExit('Invalid batch profile')
           if not isinstance(entry['artifact_id'],int) or run not in (51412736681,51411944433):raise SystemExit('Unexpected artifact identity')
           prior=sys.argv[4]
-          if prior!='aa49846e-ce6b-4bc0-8682-c7ffd3304e5f':raise SystemExit('Unexpected prior boot')
+          if prior!='371184c5-8d60-4a26-ad83-a1d43bd74c15':raise SystemExit('Unexpected prior boot')
           current=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-          if current==prior:raise SystemExit('Revalidation is only for a different boot')
+          if current!='11e10278-b2e8-454b-ad75-331d7b319ac4' or current==prior:raise SystemExit('Unexpected current boot; preserve and diagnose')
           control=inter/'.native-vendor-control'/('batch-'+profile)
           payload=control/'payload'
           if control.resolve()!=control or payload.resolve()!=payload or not payload.is_dir() or any(payload.iterdir()):
