@@ -1,0 +1,112 @@
+name: Chromium hosted CIPD inventory
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: chromium-hosted-cipd-inventory
+  cancel-in-progress: false
+
+jobs:
+  pin-package:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - name: gn-arm64
+            package: gn/gn/linux-arm64
+            version: git_revision:4df39f484f1f49f5c7f6264adc88d27811cb7b00
+            binary: gn
+            machine: '183'
+          - name: gperf-arm64
+            package: infra/3pp/tools/gperf/linux-arm64
+            version: version:3@3.2.chromium.1
+            binary: bin/gperf
+            machine: '183'
+          - name: chromium-typescript
+            package: chromium/third_party/typescript/linux-amd64
+            version: version:2@7.0.2
+            binary: lib/tsc
+            machine: '62'
+    steps:
+      - name: Resolve exact CIPD revision and verify its archive off the SD runner
+        shell: bash
+        env:
+          TOOL_NAME: ${{ matrix.name }}
+          PACKAGE: ${{ matrix.package }}
+          VERSION: ${{ matrix.version }}
+          BINARY: ${{ matrix.binary }}
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d "${RUNNER_TEMP:?}/chromium-cipd.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir "$work/home" "$work/infra"
+          export HOME="$work/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+          export GIT_TERMINAL_PROMPT=0
+          depot=f16280dcfa3b87960a46ddd57f019f0f6a66c683
+          bounded() {
+            timeout --kill-after=4s 75s python3 -I -B -c 'import os,resource,sys; n=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_FSIZE,(n,n)); os.execvp(sys.argv[2],sys.argv[2:])' "$@"
+          }
+          git init -q --bare --template= "$work/depot.git"
+          bounded 33554432 git -C "$work/depot.git" -c http.followRedirects=false -c fetch.unpackLimit=1 -c gc.auto=0 fetch --depth=1 --no-tags https://chromium.googlesource.com/chromium/tools/depot_tools.git "$depot"
+          test "$(git -C "$work/depot.git" rev-parse --verify 'FETCH_HEAD^{commit}')" = "$depot"
+          bootver=$(git -C "$work/depot.git" show "$depot:cipd_client_version")
+          [[ "$bootver" =~ ^git_revision:[0-9a-f]{40}$ ]]
+          bootsha=$(git -C "$work/depot.git" show "$depot:cipd_client_version.digests" | awk '$1=="linux-amd64" && $2=="sha256" {print $3}')
+          [[ "$bootsha" =~ ^[0-9a-f]{64}$ ]]
+          bounded 33554432 curl --fail --silent --show-error --location --max-redirs 4 --proto '=https' --proto-redir '=https' --get --data-urlencode "platform=linux-amd64" --data-urlencode "version=$bootver" -o "$work/cipd" https://chrome-infra-packages.appspot.com/client
+          printf '%s  %s\n' "$bootsha" "$work/cipd" | sha256sum -c -
+          chmod 0700 "$work/cipd"
+          bounded 67108864 "$work/cipd" pkg-fetch "$PACKAGE" -version "$VERSION" -out "$work/package.zip" -json-output "$work/pin.json"
+          python3 -I -B - "$work" <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          work = Path(sys.argv[1])
+          pkg = work / "package.zip"
+          name = os.environ["TOOL_NAME"]
+          binary = os.environ["BINARY"]
+          pin = json.loads((work / "pin.json").read_text())["result"]
+          instance = pin["instance_id"]
+          if pin["package"] != os.environ["PACKAGE"] or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", instance):
+              raise ValueError("Unexpected immutable CIPD receipt")
+          with zipfile.ZipFile(pkg) as arc:
+              entries = arc.infolist()
+              names = set()
+              tree = 0
+              for f in entries:
+                  path = PurePosixPath(f.filename)
+                  if path.is_absolute() or ".." in path.parts or f.filename in names:
+                      raise ValueError("Unsafe or duplicate CIPD archive path")
+                  names.add(f.filename)
+                  tree += f.file_size
+              if len(entries) > 50000 or tree > 512 * 1024**2 or binary not in names:
+                  raise ValueError("Unexpected CIPD profile")
+              if name == "chromium-typescript" and "lib/lib.dom.d.ts" not in names:
+                  raise ValueError("Missing Chromium-patched declaration input")
+              with arc.open(binary) as stream:
+                  head = stream.read(20)
+                  if head[:6] != b"\x7fELF\x02\x01" or len(head) != 20 or int.from_bytes(head[18:20], "little") != int(os.environ["MACHINE"]):
+                      raise ValueError("CIPD program is not the expected architecture")
+                  program_hash = hashlib.sha256(head)
+                  for block in iter(lambda: stream.read(262144), b""):
+                      program_hash.update(block)
+          with pkg.open("rb") as f:
+              archive_sha = hashlib.file_digest(f, "sha256").hexdigest()
+          print(f"stage=cipd-hosted-verified name={name} package={pin['package']} instance={instance} "
+                f"archive_sha256={archive_sha} archive_bytes={pkg.stat().st_size} "
+                f"expanded_bytes={tree} entries={len(entries)} binary_sha256={program_hash.hexdigest()}", flush=True)
+          PY
