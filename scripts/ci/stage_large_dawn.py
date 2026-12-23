@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resume the bounded Dawn checkout without changing its Chromium placeholder until verified."""
+"""Resume measured large Git checkouts without replacing the Chromium placeholder until verified."""
 import ctypes
 import hashlib
 import json
@@ -24,7 +24,27 @@ EXPECTED = (272728064, 86185, 44834447, 66)
 MAX_CHUNK_BYTES = 64 * MIB
 MAX_CHUNK_FILES = 12000
 RATE = 3 * MIB
+RELPATH = "third_party/dawn"
+SLUG = "dawn"
+PACK_LIMIT = 48 * MIB
+META_LIMIT = 64 * MIB
+SPLIT_FINAL = False
 OBJECT = re.compile(b"[0-9a-f]{40}")
+
+def set_profile(name):
+    global PIN, REMOTE, EXPECTED, RELPATH, SLUG, PACK_LIMIT, META_LIMIT, SPLIT_FINAL
+    if name == "dawn":
+        return
+    if name != "devtools":
+        raise ValueError("Unknown measured large checkout")
+    PIN = "40da9a2f224cd64c35cc55d804891e70885339ba"
+    REMOTE = "https://chromium.googlesource.com/devtools/devtools-frontend"
+    EXPECTED = (398684190, 8874, 19287092, 7)
+    RELPATH = "third_party/devtools-frontend/src"
+    SLUG = "devtools"
+    PACK_LIMIT = 256 * MIB
+    META_LIMIT = 256 * MIB
+    SPLIT_FINAL = True
 
 class Entry(NamedTuple):
     mode: str
@@ -47,19 +67,19 @@ def fetch(repo):
     repo.mkdir()
     git(repo, "init", "-q", "--template=", timeout=8)
     def bound():
-        resource.setrlimit(resource.RLIMIT_FSIZE, (48 * MIB, 48 * MIB))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (PACK_LIMIT, PACK_LIMIT))
     git(repo, "-c", "fetch.unpackLimit=1", "-c", "gc.auto=0", "fetch",
-        "--depth=1", "--no-tags", REMOTE, PIN, timeout=65, preexec_fn=bound)
+        "--depth=1", "--no-tags", REMOTE, PIN, timeout=95, preexec_fn=bound)
     head = git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}", timeout=5,
                stdout=subprocess.PIPE).stdout.strip()
     if head.decode("ascii") != PIN:
-        raise ValueError("Fetch did not yield exact Dawn commit")
+        raise ValueError("Fetch did not yield exact reviewed commit")
     (repo / ".git/HEAD").write_text(PIN + "\n")
     git(repo, "read-tree", PIN, timeout=20)
 
 def tree_plan(raw):
     if not 0 < len(raw) <= 20 * MIB:
-        raise ValueError("Dawn tree metadata bound exceeded")
+        raise ValueError("Large Git tree metadata bound exceeded")
     seen = set()
     entries = []
     totals = [0, 0, 0, 0]
@@ -86,10 +106,10 @@ def tree_plan(raw):
             totals[1] += 1
             totals[2] = max(totals[2], amount)
         else:
-            raise ValueError("Unexpected Dawn tree object")
+            raise ValueError("Unexpected Large Git tree object")
         entries.append(Entry(mode.decode(), sha.decode(), amount, name))
     if tuple(totals) != EXPECTED:
-        raise ValueError(f"Dawn tree size/entry counts differ from hosted evidence: {totals}")
+        raise ValueError(f"Large Git tree size/entry counts differ from hosted evidence: {totals}")
     return entries
 
 def groups(entries):
@@ -122,7 +142,7 @@ def safe_link(entry, raw):
     value = os.fsdecode(raw)
     target = posixpath.normpath(posixpath.join(posixpath.dirname(entry.name), value))
     if not value or "\0" in value or value.startswith("/") or target == ".." or target.startswith("../"):
-        raise ValueError("Dawn symlink escapes recovery root")
+        raise ValueError("Large Git symlink escapes recovery root")
     return value
 
 def existing(entry, path, dev):
@@ -252,8 +272,8 @@ def install_git(repo, ready, scratch, dev, boot):
             raise ValueError("Unexpected temporary Git file type")
         with open(a, "rb") as source, open(b, "xb") as target:
             for chunk in iter(lambda: source.read(MIB // 4), b""):
-                if paced.bytes + len(chunk) > 64 * MIB:
-                    raise ValueError("Dawn Git metadata exceeds measured staging allowance")
+                if paced.bytes + len(chunk) > META_LIMIT:
+                    raise ValueError("Large Git metadata exceeds measured staging allowance")
                 paced.content(len(chunk))
                 if target.write(chunk) != len(chunk):
                     raise IOError("Short Git metadata copy")
@@ -269,23 +289,25 @@ def install_git(repo, ready, scratch, dev, boot):
     head = git(ready, "rev-parse", "--verify", "HEAD", stdout=subprocess.PIPE,
                timeout=8).stdout.strip()
     if head.decode("ascii") != PIN:
-        raise ValueError("Staged detached HEAD does not match Dawn pin")
+        raise ValueError("Staged detached HEAD does not match reviewed pin")
     git(ready, "diff-index", "--cached", "--quiet", PIN, "--", timeout=12)
-    print(f"stage=dawn-git-metadata-verified bytes={paced.bytes}", flush=True)
+    print(f"stage={SLUG}-git-metadata-verified bytes={paced.bytes}", flush=True)
 
 def main(root, boot):
     src = root / "src"
-    dest = src / "third_party/dawn"
+    dest = src / RELPATH
+    if dest.parent.resolve(strict=True) != dest.parent:
+        raise ValueError("Large checkout target parent resolves through a link")
     dev = src.stat().st_dev
     safe_dir(dest.parent, dev, False)
     original = safe_dir(dest, dev, False)
     if next(dest.iterdir(), None) is not None:
-        raise ValueError("Dawn destination is not an empty placeholder; preserved")
-    link = git(src, "ls-tree", "-z", ROOT_PIN, "--", "third_party/dawn",
+        raise ValueError("Large checkout destination is not an empty placeholder; preserved")
+    link = git(src, "ls-tree", "-z", ROOT_PIN, "--", RELPATH,
                stdout=subprocess.PIPE, timeout=6).stdout
-    if link != f"160000 commit {PIN}\tthird_party/dawn\0".encode():
-        raise ValueError("Chromium pinned root Git tree disagrees with Dawn checkout plan")
-    scratch = root / f".chromium-dawn-stage-{PIN}"
+    if link != f"160000 commit {PIN}\t{RELPATH}\0".encode():
+        raise ValueError("Chromium pinned root Git tree disagrees with measured checkout plan")
+    scratch = root / f".chromium-{SLUG}-stage-{PIN}"
     if not os.path.lexists(scratch):
         scratch.mkdir(mode=0o700)
     info = safe_dir(scratch, dev, False)
@@ -296,8 +318,8 @@ def main(root, boot):
     if os.path.lexists(ready / ".git"):
         raise ValueError("Previous metadata finalization interrupted; verify before touching")
     health(boot)
-    with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="chromium-dawn-fetch.") as td:
-        repo = Path(td) / "dawn"
+    with tempfile.TemporaryDirectory(dir="/dev/shm", prefix=f"chromium-{SLUG}-fetch.") as td:
+        repo = Path(td) / SLUG
         fetch(repo)
         raw = git(repo, "ls-tree", "-r", "-l", "-z", PIN, timeout=15,
                   stdout=subprocess.PIPE).stdout
@@ -316,7 +338,7 @@ def main(root, boot):
             path = scratch / f"done-{ix:03d}.json"
             if not text_record(path, receipt):
                 todo.append((ix, group, path, receipt))
-        print(f"stage=dawn-recovery-resume total_chunks={len(batch)} remaining_chunks={len(todo)}", flush=True)
+        print(f"stage={SLUG}-recovery-resume total_chunks={len(batch)} remaining_chunks={len(todo)}", flush=True)
         pace = Pace()
         with tempfile.TemporaryDirectory(dir=scratch, prefix=".attempt.") as temps:
             proc = subprocess.Popen(["git", "-C", str(repo), "cat-file", "--batch"],
@@ -330,26 +352,32 @@ def main(root, boot):
                         put(proc, entry, destination(ready, entry.name, dev), dev, pace, Path(temps))
                     health(boot)
                     write_record(receipt_path, receipt)
-                    print(f"stage=dawn-chunk-verified chunk={ix} entries={len(group)} bytes={sum(x.size for x in group)}", flush=True)
+                    print(f"stage={SLUG}-chunk-verified chunk={ix} entries={len(group)} bytes={sum(x.size for x in group)}", flush=True)
             finally:
                 proc.stdin.close()
                 if proc.wait(timeout=10):
                     raise ValueError("Pinned object feeder failed")
         if len(todo) > 2:
-            print(f"stage=dawn-deferred remaining_chunks={len(todo)-2} paced_bytes={pace.bytes}", flush=True)
+            print(f"stage={SLUG}-deferred remaining_chunks={len(todo)-2} paced_bytes={pace.bytes}", flush=True)
+            return
+        if SPLIT_FINAL and todo:
+            print(f"stage={SLUG}-metadata-deferred paced_bytes={pace.bytes}", flush=True)
             return
         health(boot)
         install_git(repo, ready, scratch, dev, boot)
         now = safe_dir(dest, dev, False)
         if now.st_ino != original.st_ino or next(dest.iterdir(), None) is not None:
-            raise ValueError("Dawn placeholder changed, not replacing it")
+            raise ValueError("Large checkout placeholder changed, not replacing it")
         os.rename(ready, dest)
         head = git(dest, "rev-parse", "--verify", "HEAD", stdout=subprocess.PIPE,
                    timeout=8).stdout.strip()
         if head.decode("ascii") != PIN:
-            raise ValueError("Placed Dawn HEAD differs")
+            raise ValueError("Placed checkout HEAD differs")
         health(boot)
-        print(f"stage=dependency-placed-and-verified path=src/third_party/dawn pin={PIN}", flush=True)
+        print(f"stage=dependency-placed-and-verified path=src/{RELPATH} pin={PIN}", flush=True)
 
 if __name__ == "__main__":
+    if len(sys.argv) not in (3, 4):
+        raise SystemExit("Expected root and boot context plus optional measured profile")
+    set_profile(sys.argv[3] if len(sys.argv) == 4 else "dawn")
     main(Path(sys.argv[1]), sys.argv[2])
