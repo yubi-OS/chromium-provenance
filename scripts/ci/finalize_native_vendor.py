@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Seal exact vendor placement receipts and prepare offline Cargo configs without replacing files."""
+import hashlib,json,os,re,stat,string,sys,tomllib
+from pathlib import Path
+
+LOCK='4000d7af1adbb8a43261474f93ad410aa42719a1cc9c2149a5c04e55aa6ca3f2'
+MAP='b8c2e53af37da2e0320fa709b00381dee62f9f91df201f9f8026c64b366f255f'
+STDLIB_LOCK_BLOB='bd63144008d6cc93567f6b9ef4ff5d9194d77978'
+CARGO_TEMPLATE_BLOB='93b0d1164f1a12bb621bfcb94233555875e1b3aa'
+BOOT=Path('/proc/sys/kernel/random/boot_id')
+ERRORS=Path('/sys/fs/ext4/mmcblk0p1/errors_count')
+
+def digest(path):
+    with path.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+def blob(data):return hashlib.sha1(f'blob {len(data)}\0'.encode()+data).hexdigest()
+def health(boot):
+    if BOOT.read_text().strip()!=boot or ERRORS.read_text().strip()!='0':raise ValueError('Host changed or ext4 errors')
+def realdir(p,dev):
+    st=p.lstat()
+    if p.resolve()!=p or not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.getuid() or st.st_dev!=dev:raise ValueError('Unexpected directory '+str(p))
+    return st
+def file(p,dev,limit=16*1024**2):
+    st=p.lstat()
+    if p.resolve()!=p or not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_dev!=dev or st.st_nlink!=1 or st.st_size>limit:
+        raise ValueError('Unexpected file '+str(p))
+    return p.read_bytes()
+def jsonfile(p,dev,limit=16*1024**2):return json.loads(file(p,dev,limit))
+def checked_config(path,data,dev):
+    if os.path.lexists(path):
+        if file(path,dev)!=data:raise ValueError('Existing config differs, preserved: '+str(path))
+def put(path,data,dev):
+    checked_config(path,data,dev)
+    if not os.path.lexists(path):
+        with path.open('xb') as f:f.write(data);f.flush();os.fsync(f.fileno())
+def config(directory,include_git=True):
+    git='[source."git+https://github.com/rust-lang/team"]\ngit = "https://github.com/rust-lang/team"\nreplace-with = "vendored-sources"\n\n' if include_git else ''
+    rendered='[source.crates-io]\nreplace-with = "vendored-sources"\n\n'+git+'[source.vendored-sources]\ndirectory = '+json.dumps(str(directory))+'\n\n[net]\noffline = true\n'
+    tomllib.loads(rendered)
+    return rendered.encode()
+def package_check(pkg,checksum,dev,verify_all=False):
+    realdir(pkg,dev)
+    raw=file(pkg/'.cargo-checksum.json',dev)
+    c=json.loads(raw)
+    if c.get('package','missing')!=checksum or not isinstance(c.get('files'),dict) or 'Cargo.toml' not in c['files']:raise ValueError('Cargo package checksum differs: '+str(pkg))
+    if verify_all:
+        seen=set()
+        for directory,dirs,names in os.walk(pkg,followlinks=False):
+            for name in dirs:realdir(Path(directory)/name,dev)
+            for name in names:
+                f=Path(directory)/name
+                if f==pkg/'.cargo-checksum.json':continue
+                rel=f.relative_to(pkg).as_posix()
+                if rel not in c['files'] or hashlib.sha256(file(f,dev,128*1024**2)).hexdigest()!=c['files'][rel]:raise ValueError('Library crate file differs: '+str(f))
+                seen.add(rel)
+        if seen!=set(c['files']):raise ValueError('Library crate inventory differs')
+    return hashlib.sha256(raw).hexdigest()
+
+def main(root,lockpath,mappath,boot):
+    health(boot)
+    l=lockpath.read_bytes();a=mappath.read_bytes()
+    if hashlib.sha256(l).hexdigest()!=LOCK or hashlib.sha256(a).hexdigest()!=MAP:raise ValueError('Input manifests differ')
+    lock=json.loads(l);assets=json.loads(a)
+    src=root/'src';rust=src/'third_party/rust-src';inter=src/'third_party/rust-toolchain-intermediate';dev=inter.stat().st_dev
+    for p in (src,rust,rust/'library',inter):realdir(p,dev)
+    owner=inter/'.native-vendor-control';vendor=inter/'native-vendor'
+    c=realdir(owner,dev);v=realdir(vendor,dev)
+    if jsonfile(owner/'owner.json',dev)!={'map_sha256':MAP,'lock_sha256':LOCK,'device':dev,'vendor_inode':v.st_ino,'control_inode':c.st_ino}:raise ValueError('Vendor owner differs')
+    profiles={str(w['batch']):w for w in assets['registry']};profiles['git']=assets['git']
+    evidence={}
+    for profile,w in sorted(profiles.items()):
+        batch=owner/('batch-'+profile);realdir(batch,dev)
+        payload=batch/'payload';p=realdir(payload,dev)
+        if any(payload.iterdir()):raise ValueError('Unplaced batch remains')
+        if jsonfile(batch/'plan.json',dev)!={'map':MAP,'tar':w['tar_sha256'],'inode':p.st_ino,'device':dev,'profile':profile}:raise ValueError('Batch plan differs')
+        receipt=batch/f'complete-{boot}.json';r=jsonfile(receipt,dev)
+        expected={'profile':profile,'tar':w['tar_sha256'],'packages':w['packages'],'files':w['files'],'bytes':w['bytes'],'boot':boot,'groups':r.get('groups')}
+        if r!=expected or not isinstance(r['groups'],int) or r['groups']<1:raise ValueError('Batch completion differs')
+        total=files=0
+        for i in range(r['groups']):
+            g=jsonfile(batch/f'group-{i:03d}-{boot}.json',dev)
+            if (g['profile'],g['tar'],g['index'],g['boot'])!=(profile,w['tar_sha256'],i,boot) or not re.fullmatch('[a-f0-9]{64}',g['group_sha256']):raise ValueError('Current boot group receipt differs')
+            total+=g['bytes'];files+=g['files']
+        if total!=r['bytes'] or files!=r['files']:raise ValueError('Group receipt totals differ')
+        evidence[profile]=digest(receipt)
+        health(boot)
+    packages={f"{p['name']}-{p['version']}":p['checksum'] for p in lock['registry']}
+    if len(packages)!=1622:raise ValueError('Registry set differs')
+    packages['rust_team_data-1.0.0']=None
+    if {p.name for p in vendor.iterdir()}!=set(packages):raise ValueError('Final vendor directory set differs')
+    hashes={}
+    for i,(name,checksum) in enumerate(sorted(packages.items())):
+        hashes[name]=package_check(vendor/name,checksum,dev)
+        if i%128==0:health(boot)
+    lib=rust/'library';stdlib=lib/'vendor';realdir(stdlib,dev)
+    liblock=file(lib/'Cargo.lock',dev)
+    if blob(liblock)!=STDLIB_LOCK_BLOB:raise ValueError('Rust stdlib Cargo lock differs')
+    library_packages={f"{p['name']}-{p['version']}":p['checksum'] for p in tomllib.loads(liblock.decode())['package'] if p.get('source')=='registry+https://github.com/rust-lang/crates.io-index'}
+    if len(library_packages)!=31 or {p.name for p in stdlib.iterdir()}!=set(library_packages):raise ValueError('Stdlib package closure differs')
+    library_hashes={n:package_check(stdlib/n,h,dev,True) for n,h in sorted(library_packages.items())}
+    tpl=file(src/'tools/rust/cargo-config.toml.template',dev)
+    if blob(tpl)!=CARGO_TEMPLATE_BLOB:raise ValueError('Unexpected Chromium Cargo config template')
+    sysroot=src/'third_party/llvm-build-tools/debian_bullseye_arm64_sysroot'
+    home=rust/'cargo-home';vlink=rust/'vendor'
+    root_config=config(vlink)
+    lib_config=config(stdlib,False)
+    # Keep the reviewed Chromium template, including x86 host flags, and add the exact ARM64 host equivalent.
+    home_config=(string.Template(tpl.decode()).substitute(DEBIAN_SYSROOT=str(sysroot))+'\n[host.aarch64-unknown-linux-gnu]\nrustflags = ["-Clink-arg=--sysroot='+str(sysroot)+'"]\n\n').encode()+root_config
+    parsed=tomllib.loads(home_config.decode())
+    if parsed['host']['aarch64-unknown-linux-gnu']['rustflags']!=['-Clink-arg=--sysroot='+str(sysroot)] or parsed['net']['offline']!=True:raise ValueError('Cargo config did not render')
+    targets={rust/'.cargo/config.toml':root_config,lib/'.cargo/config.toml':lib_config,home/'config.toml':home_config}
+    if os.path.lexists(vlink):
+        if not vlink.is_symlink() or os.readlink(vlink)!=str(vendor) or vlink.resolve()!=vendor:raise ValueError('Existing vendor path differs')
+    for p,data in targets.items():
+        if os.path.lexists(p.parent):realdir(p.parent,dev);checked_config(p,data,dev)
+    # All inputs checked first; only create exact previously absent paths.
+    health(boot)
+    if not os.path.lexists(vlink):os.symlink(str(vendor),vlink)
+    for p,data in targets.items():
+        if not os.path.lexists(p.parent):p.parent.mkdir(mode=0o755)
+        realdir(p.parent,dev);put(p,data,dev)
+    cfg={str(path):hashlib.sha256(data).hexdigest() for path,data in targets.items()}
+    report={'boot':boot,'map_sha256':MAP,'lock_sha256':LOCK,'vendor':str(vendor),'packages':len(packages),'library_packages':len(library_packages),'completion_receipts':evidence,'package_checksum_index_sha256':hashlib.sha256(json.dumps(hashes,sort_keys=True,separators=(',',':')).encode()).hexdigest(),'library_checksum_index_sha256':hashlib.sha256(json.dumps(library_hashes,sort_keys=True,separators=(',',':')).encode()).hexdigest(),'config_hashes':cfg}
+    health(boot)
+    path=owner/f'closure-{boot}.json'
+    data=(json.dumps(report,sort_keys=True,separators=(',',':'))+'\n').encode();put(path,data,dev)
+    print('stage=native-vendor-closure-verified '+json.dumps({'packages':len(packages),'library_packages':len(library_packages),'receipt_sha256':hashlib.sha256(data).hexdigest(),'boot':boot}),flush=True)
+if __name__=='__main__':
+    main(Path(sys.argv[1]),Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4])
