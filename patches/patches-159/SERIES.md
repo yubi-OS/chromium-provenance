@@ -7,6 +7,9 @@
 | Derived from | `patches-156/0001..0039` (base `1d17a2e2`), rebased; plus `0040` (restores `patches-153/0020`), `0041` (Regression #1), `0042` (Regression #2) |
 | Apply | `git am patches-159/0*.patch` on a `320e043c` checkout. Apply in order: later patches modify files that earlier ones create, so a single `git apply --check 0*.patch` over all files fails by design. That is a git limitation; the original `patches-156` fails the same way at `0003`. |
 
+
+**2026-12-23 ARM64 bootstrap correction:** patch 0039 now additionally supplies `[target.aarch64-unknown-linux-gnu]` in `tools/rust/config.toml.template`, using the same external LLVM paths as the existing Linux x86-64 target. Without this target table the Rust bootstrap would fall back to its own LLVM source build despite Chromium's separately compiled pinned LLVM. Exact Chromium base template blob `c9fd135422c8f717eb8859d6a30267a279e5e775`, expected postimage `94abc788e4b5f636d5e7f1c32e7020dae65f6f4e`. The revised 0039 passed `git apply --check --whitespace=error` and `git apply` against all six exact upstream files, and the rendered TOML target entries agree. The prior full-series results below describe the December 17 verification; the updated complete series and actual host placement are still to be rerun.
+
 ## Verification (clean room)
 
 The clean-room repo is a new git repository holding only the untouched `320e043c` files the series touches, plus `DEPS`: 85 files, each fetched from gitiles `?format=TEXT` and blob-hash-checked, with upstream modes (`typescript.py`, `build_rust.py` and `build_bindgen.py` are 100755, `host_tools.py` 100644). It has no 153 or 156 objects, so no 3-way fallback is possible. Re-run independently during integration (2026-12-17) after 0039/0040 were reconciled.
