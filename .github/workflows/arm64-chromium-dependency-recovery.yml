@@ -34,6 +34,10 @@ on:
           - staged-spirv-tools
           - staged-vulkan-validation
           - staged-oak
+          - staged-compiler-rt
+          - staged-eigen3
+          - staged-ffmpeg
+          - staged-perfetto
           - staged-quiche
           - staged-pdfium
           - staged-libaom
@@ -138,6 +142,10 @@ jobs:
               "staged-spirv-tools": ("src/third_party/spirv-tools/src",),
               "staged-vulkan-validation": ("src/third_party/vulkan-validation-layers/src",),
               "staged-oak": ("src/third_party/oak/src",),
+              "staged-compiler-rt": ("src/third_party/compiler-rt/src",),
+              "staged-eigen3": ("src/third_party/eigen3/src",),
+              "staged-ffmpeg": ("src/third_party/ffmpeg",),
+              "staged-perfetto": ("src/third_party/perfetto",),
               "staged-quiche": ("src/net/third_party/quiche/src",),
               "staged-pdfium": ("src/third_party/pdfium",),
               "staged-libaom": ("src/third_party/libaom/source/libaom",),
@@ -195,6 +203,10 @@ jobs:
               "staged-spirv-tools": (6, 26952586, 1756, 790649, 34, "https://chromium.googlesource.com/external/github.com/KhronosGroup/SPIRV-Tools", "b570f00a782a7bf4006964e8284dd8c10c4c549b"),
               "staged-vulkan-validation": (10, 60666818, 1033, 8325536, 72, "https://chromium.googlesource.com/external/github.com/KhronosGroup/Vulkan-ValidationLayers", "ec186873b9c2948b7a00434d6e51940da954438e"),
               "staged-oak": (21, 89210984, 2188, 29203728, 109, "https://chromium.googlesource.com/external/github.com/project-oak/oak.git", "5e3b64f6ac085e32e9c06b4ca2085a0f5dfa9896"),
+              "staged-compiler-rt": (8, 41955290, 5065, 16125794, 56, "https://chromium.googlesource.com/external/github.com/llvm/llvm-project/compiler-rt.git", "b4a6f558b5de38b73a51119d162178fe5ad98180"),
+              "staged-eigen3": (8, 24247641, 2318, 212215, 36, "https://chromium.googlesource.com/external/gitlab.com/libeigen/eigen.git", "7f34b4ed8f5c8befdb2556b9803d6cfa86fee5c5"),
+              "staged-ffmpeg": (23, 98789535, 11352, 969966, 136, "https://chromium.googlesource.com/chromium/third_party/ffmpeg.git", "69fcec9338cdd9f1c48ee80851c2edbb337328b7"),
+              "staged-perfetto": (69, 132321184, 13146, 7572484, 225, "https://chromium.googlesource.com/external/github.com/google/perfetto.git", "b6533c5df1422eae58d2d3212510d47483d2631c"),
               "staged-quiche": (5, 21240852, 1818, 902167, 27, "https://quiche.googlesource.com/quiche.git", "ac027f3065b8dcdf268386040785a5dc759f79a9"),
               "staged-pdfium": (12, 39293660, 5251, 3437260, 52, "https://pdfium.googlesource.com/pdfium.git", "0e1e2a6f7b72d979f6771d922c61c3c52323632a"),
               "staged-libaom": (9, 39071195, 1520, 1169179, 48, "https://aomedia.googlesource.com/aom.git", "2187a67588dff3fff499bed8068de15229b5327e"),
