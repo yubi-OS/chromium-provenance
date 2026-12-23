@@ -48,6 +48,11 @@ RUST_SUBMODULE_PROFILES = {
     "rust-src-doc-reference": ("2dafab96d919d6ab2884488e970bf95610ff83eb", "https://github.com/rust-lang/reference.git", (1603203, 213, 74833, 0), "src/doc/reference", 4, 9, False),
     "rust-src-llvm-project": ("f738f3b0ed65c01edcb44a504a77edc12a82c319", "https://github.com/rust-lang/llvm-project.git", (2246847857, 180643, 25784677, 0), "src/llvm-project", 336, 384, True),
     "rust-src-tools-rustc-perf": ("208d929efe770996eb02cd3d2712623ea48b7646", "https://github.com/rust-lang/rustc-perf.git", (140713543, 15026, 4783119, 0), "src/tools/rustc-perf", 28, 34, True),
+    "rust-tpde-args": ("cc2368ca0d8a962862c96c00fe919e1480050f51", "https://github.com/Taywee/args.git", (1047555, 34, 657891, 0), "src/tpde/deps/args", 4, 9, False),
+    "rust-tpde-disarm": ("2d13d3f410a52daff1c5d8ef07d623332f372560", "https://github.com/aengelke/disarm.git", (3589285, 43, 974908, 0), "src/tpde/deps/disarm", 4, 9, False),
+    "rust-tpde-doxygen-awesome-css": ("9760c30014131f4eacb8e96f15f3869c7bc5dd8c", "https://github.com/jothepro/doxygen-awesome-css.git", (6243520, 36, 5614878, 0), "src/tpde/deps/doxygen-awesome-css", 9, 14, False),
+    "rust-tpde-fadec": ("3994d89500985491b1a7ccc17827a22058b3de49", "https://github.com/aengelke/fadec.git", (784490, 22, 230424, 0), "src/tpde/deps/fadec", 4, 9, False),
+    "rust-tpde-spdlog": ("27cb4c76708608465c413f6d0e6b8d99a4d84302", "https://github.com/gabime/spdlog.git", (1155220, 172, 164588, 0), "src/tpde/deps/spdlog", 4, 9, False),
 }
 GROUPS_PER_JOB = 2
 TREE_LIMIT = 20 * MIB
@@ -551,6 +556,27 @@ def main(root, boot):
             digest = git(parent, "hash-object", "--no-filters", "--", ".gitmodules", stdout=subprocess.PIPE, timeout=5).stdout.strip()
             if digest != b"bbd05e8b2de2b1f5cef037adeb9adf3ac7dc536f":
                 raise ValueError("Rust submodule manifest hash differs")
+            if SLUG.startswith("rust-tpde-"):
+                # Nested TPDE submodule: anchor its installed parent to the exact
+                # Rust root gitlink, then verify TPDE's own pinned manifest.
+                tpde_pin = "9779acf4ada3736e779391da1e4b3369dba08024"
+                parent_link = git(parent, "ls-tree", "-z", base, "--", "src/tpde",
+                                  stdout=subprocess.PIPE, timeout=6).stdout
+                if parent_link != f"160000 commit {tpde_pin}\tsrc/tpde\0".encode():
+                    raise ValueError("Rust root TPDE gitlink differs")
+                parent = parent / "src/tpde"
+                safe_dir(parent, dev, False)
+                if parent.resolve(strict=True) != parent:
+                    raise ValueError("TPDE parent resolves through a link")
+                base = tpde_pin
+                if git(parent, "rev-parse", "--verify", "HEAD", stdout=subprocess.PIPE, timeout=5).stdout.strip() != base.encode():
+                    raise ValueError("Installed TPDE parent revision differs")
+                manifest = parent / ".gitmodules"
+                if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_dev != dev:
+                    raise ValueError("TPDE submodule manifest is not a regular same-device file")
+                digest = git(parent, "hash-object", "--no-filters", "--", ".gitmodules", stdout=subprocess.PIPE, timeout=5).stdout.strip()
+                if digest != b"d5dc0900c97f85e69456373989cbd3613797cfa1":
+                    raise ValueError("TPDE submodule manifest hash differs")
             child = str(dest.relative_to(parent))
             link = git(parent, "ls-tree", "-z", base, "--", child, stdout=subprocess.PIPE, timeout=6).stdout
             if link != f"160000 commit {PIN}\t{child}\0".encode():
