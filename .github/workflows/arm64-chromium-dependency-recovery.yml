@@ -1,0 +1,133 @@
+name: Chromium bounded dependency recovery
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chromium-high-mem
+  cancel-in-progress: false
+
+env:
+  BUILD_ROOT: /mnt/extended/chromium-build
+
+jobs:
+  recover-cpu-features:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 3
+    steps:
+      - name: Materialize the pinned cpu_features dependency into its empty placeholder
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+        run: |
+          set -euo pipefail
+          test "$ACTUAL_RUNNER" = ubuntu
+          root=$(realpath -e -- "$BUILD_ROOT")
+          test "$root" = /srv/chromium-ci/chromium-build
+          test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$root")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          test -d "$root/src" && test ! -L "$root/src"
+          test "$(git -C "$root/src" rev-parse --verify HEAD)" = 320e043c27115e490236803d38a3bac84239eff5
+          test -f "$root/src/DEPS" && test ! -L "$root/src/DEPS"
+          test "$(git hash-object --no-filters -- "$root/src/DEPS")" = 28fd564cb21d0747a8b448ce59fb72045f32912d
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          boot=$(cat /proc/sys/kernel/random/boot_id)
+          printf '%s boot=%s stage=dependency-recovery-preflight\n' "$(date -u +%FT%TZ)" "$boot"
+          timeout --kill-after=5s 60s nice -n 19 ionice -c3 python3 -I -B - "$root" <<'PY'
+          import os
+          from pathlib import Path
+          import resource
+          import stat
+          import subprocess
+          import sys
+          import tempfile
+
+          root = Path(sys.argv[1])
+          parts = ("src", "third_party", "cpu_features")
+          remote = "https://chromium.googlesource.com/external/github.com/google/cpu_features.git"
+          pin = "81d13c49649f0714dd41fb56bb246398b6584085"
+          mount_dev = root.stat().st_dev
+          base_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOATIME
+
+          def checked_empty(parent):
+              fd = os.open("src", base_flags, dir_fd=parent)
+              try:
+                  st = os.fstat(fd)
+                  if st.st_dev != mount_dev or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) not in (0o755, 0o775):
+                      raise SystemExit("Dependency placeholder ownership, mode or mount is unexpected")
+                  with os.scandir(fd) as it:
+                      if next(it, None) is not None:
+                          raise SystemExit("Dependency placeholder is not empty; no replacement")
+                  if os.listxattr(fd):
+                      raise SystemExit("Dependency placeholder carries extended metadata; no replacement")
+                  return st
+              finally:
+                  os.close(fd)
+
+          def low_limits():
+              resource.setrlimit(resource.RLIMIT_FSIZE, (8 * 1024**2, 8 * 1024**2))
+
+          parent = os.open(root, base_flags)
+          try:
+              for name in parts:
+                  nxt = os.open(name, base_flags, dir_fd=parent)
+                  os.close(parent)
+                  parent = nxt
+                  if os.fstat(parent).st_dev != mount_dev:
+                      raise SystemExit("Refusing to cross a mount")
+              original = checked_empty(parent)
+              print("stage=dependency-placeholder-empty path=src/third_party/cpu_features/src", flush=True)
+              with tempfile.TemporaryDirectory(dir=root, prefix=".cpu-features-recover.") as td:
+                  td = Path(td)
+                  staging = td / "ready"
+                  staging.mkdir()
+                  env = {"PATH": os.environ["PATH"], "HOME": str(td), "LC_ALL": "C",
+                         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                         "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+                  def git(*args, timeout=5):
+                      return subprocess.run(
+                          ["git", "-C", str(staging), "-c", "gc.auto=0", "-c", "core.hooksPath=/dev/null",
+                           "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=15", *args],
+                          env=env, check=True, text=True, stdout=subprocess.PIPE,
+                          timeout=timeout, preexec_fn=low_limits,
+                      ).stdout.strip()
+                  git("init", "-q", "--template=")
+                  git("remote", "add", "origin", remote)
+                  print(f"stage=dependency-fetch-start pin={pin}", flush=True)
+                  git("fetch", "--progress", "--no-tags", "--depth=1", "origin", pin, timeout=30)
+                  if git("rev-parse", "--verify", "FETCH_HEAD^{commit}") != pin:
+                      raise SystemExit("Fetched dependency pin mismatch")
+                  git("checkout", "-q", "--detach", pin)
+                  if git("rev-parse", "--verify", "HEAD") != pin or git("status", "--porcelain", "--untracked-files=no"):
+                      raise SystemExit("Staged dependency checkout did not verify clean")
+                  print("stage=dependency-staged-and-verified", flush=True)
+                  fresh = checked_empty(parent)
+                  if (original.st_dev, original.st_ino) != (fresh.st_dev, fresh.st_ino):
+                      raise SystemExit("Dependency placeholder changed; no replacement")
+                  if os.stat(root.joinpath(*parts)).st_ino != os.fstat(parent).st_ino:
+                      raise SystemExit("Dependency parent changed; no replacement")
+                  os.chmod(staging, stat.S_IMODE(original.st_mode))
+                  os.rename(staging, "src", dst_dir_fd=parent)
+                  placed_fd = os.open("src", base_flags, dir_fd=parent)
+                  try:
+                      git_fd = os.open(".git", base_flags, dir_fd=placed_fd)
+                      try:
+                          head_fd = os.open("HEAD", os.O_RDONLY | os.O_NOFOLLOW | os.O_NOATIME, dir_fd=git_fd)
+                          with os.fdopen(head_fd, "rb") as handle:
+                              if handle.read(64).strip() != pin.encode("ascii"):
+                                  raise SystemExit("Placed dependency HEAD did not verify")
+                      finally:
+                          os.close(git_fd)
+                  finally:
+                      os.close(placed_fd)
+                  print(f"stage=dependency-placed-and-verified pin={pin}", flush=True)
+          finally:
+              os.close(parent)
+          PY
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          printf '%s boot=%s stage=dependency-recovery-complete\n' "$(date -u +%FT%TZ)" "$boot"
