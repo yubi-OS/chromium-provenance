@@ -1,0 +1,186 @@
+name: Chromium guarded Rust stdlib vendor staging
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: chromium-high-mem
+  cancel-in-progress: false
+
+jobs:
+  stage-pinned-vendor:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 5
+    steps:
+      - id: preflight
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+        run: |
+          set -euo pipefail
+          test "$ACTUAL_RUNNER" = ubuntu
+          root=$(realpath -e -- /mnt/extended/chromium-build)
+          test "$root" = /srv/chromium-ci/chromium-build
+          src="$root/src"
+          rust="$src/third_party/rust-src"
+          test "$(realpath -e -- "$rust/library")" = "$rust/library"
+          test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$rust/library")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+          test "$(git -C "$src" rev-parse HEAD)" = 320e043c27115e490236803d38a3bac84239eff5
+          test "$(git hash-object --no-filters -- "$src/DEPS")" = 28fd564cb21d0747a8b448ce59fb72045f32912d
+          case "$(git -C "$rust" rev-parse HEAD)" in 96a18bf5ffa2b24f9cf3d1c731a9eb121c1acad9|41b321963cf979d564d4bb447d9a09347664659f) ;; *) exit 2;; esac
+          test "$(git -C "$rust" hash-object --no-filters -- library/Cargo.toml)" = 788c990c163440c389f4891cc0b3fa521ba79ad4
+          test "$(git -C "$rust" hash-object --no-filters -- library/Cargo.lock)" = bd63144008d6cc93567f6b9ef4ff5d9194d77978
+          test "$(git -C "$rust/library/backtrace" rev-parse --show-toplevel)" = "$rust/library/backtrace"
+          test "$(git -C "$rust/library/backtrace" rev-parse HEAD)" = d902726a1dcdc1e1c66f73d1162181b5423c645b
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          boot=$(cat /proc/sys/kernel/random/boot_id)
+          ram=$(mktemp -d /dev/shm/chromium-rust-vendor.XXXXXXXX)
+          printf 'ram=%s\nboot=%s\nrust=%s\n' "$ram" "$boot" "$rust" >> "$GITHUB_OUTPUT"
+          printf '%s boot=%s stage=rust-vendor-stage-preflight\n' "$(date -u +%FT%TZ)" "$boot"
+      - name: Download exact hosted public-crates payload into tmpfs
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          artifact-ids: '17642066987'
+          run-id: '51284379885'
+          repository: yubi-OS/chromium-provenance
+          github-token: ${{ github.token }}
+          path: ${{ steps.preflight.outputs.ram }}/artifact
+      - name: Verify immutable archive, then place by paced no-overwrite copy
+        shell: bash
+        env:
+          RAM: ${{ steps.preflight.outputs.ram }}
+          BOOT: ${{ steps.preflight.outputs.boot }}
+          RUST: ${{ steps.preflight.outputs.rust }}
+        run: |
+          set -euo pipefail
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$BOOT"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          timeout --kill-after=5s 150s nice -n 19 ionice -c3 python3 -I -B - <<'PY'
+          import ctypes,hashlib,json,os,posixpath,shutil,stat,tarfile,tempfile,time,tomllib
+          from pathlib import Path
+          DIGEST="61a7119ad0dc5997218ab6fa91f4fd80d0f5f72bf91708725d8faa6594548a34"
+          COMPRESSED, BYTES, FILES, PACKAGES=2046256,16381971,1311,31
+          EXPECTED={"rust_base":"96a18bf5ffa2b24f9cf3d1c731a9eb121c1acad9","lock_blob":"bd63144008d6cc93567f6b9ef4ff5d9194d77978","backtrace":"d902726a1dcdc1e1c66f73d1162181b5423c645b","packages":PACKAGES,"files":FILES,"expanded_bytes":BYTES,"compressed_bytes":COMPRESSED,"sha256":DIGEST}
+          def digest(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def health(boot):
+              if Path("/proc/sys/kernel/random/boot_id").read_text().strip()!=boot or Path("/sys/fs/ext4/mmcblk0p1/errors_count").read_text().strip()!="0":
+                  raise ValueError("Host health changed")
+          def validate_tree(root):
+              files=total=0
+              entries={}
+              for p in root.rglob("*"):
+                  s=p.lstat()
+                  if p.resolve(strict=True)!=p or not (stat.S_ISDIR(s.st_mode) or stat.S_ISREG(s.st_mode)):
+                      raise ValueError("Unexpected vendor path/type")
+                  name=p.relative_to(root).as_posix()
+                  if len(entries)>4000:
+                      raise ValueError("Vendor entry bound exceeded")
+                  if stat.S_ISREG(s.st_mode):
+                      files+=1;total+=s.st_size
+                      if files>FILES or total>BYTES:raise ValueError("Vendor content bound exceeded")
+                      entries[name]=("file",s.st_size,stat.S_IMODE(s.st_mode),digest(p))
+                  else:entries[name]=("dir",0,stat.S_IMODE(s.st_mode),"")
+              if (files,total)!=(FILES,BYTES):raise ValueError("Vendor archive content differs")
+              return entries
+          def copy_paced(source,ready):
+              start=time.monotonic();sent=0
+              def copy(a,b):
+                  nonlocal sent
+                  with open(a,"rb") as src,open(b,"xb") as out:
+                      for block in iter(lambda:src.read(262144),b""):
+                          sent+=len(block)
+                          if sent>BYTES:raise ValueError("Paced bytes exceeded")
+                          time.sleep(max(0,sent/(3*1024**2)-(time.monotonic()-start)))
+                          if out.write(block)!=len(block):raise IOError("Short vendor write")
+                  shutil.copystat(a,b,follow_symlinks=False)
+                  return b
+              shutil.copytree(source,ready,symlinks=False,copy_function=copy)
+              if sent!=BYTES:raise ValueError("Paced vendor byte count differs")
+          def place(a,b):
+              lib=ctypes.CDLL(None,use_errno=True)
+              rename=lib.renameat2
+              rename.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
+              rename.restype=ctypes.c_int
+              if rename(-100,os.fsencode(a),-100,os.fsencode(b),1)!=0:
+                  err=ctypes.get_errno();raise OSError(err,os.strerror(err),str(b))
+          def main():
+              ram=Path(os.environ["RAM"]);rust=Path(os.environ["RUST"]);boot=os.environ["BOOT"]
+              if ram.parent!=Path("/dev/shm") or not ram.name.startswith("chromium-rust-vendor.") or ram.resolve(strict=True)!=ram:
+                  raise ValueError("Unexpected scratch directory")
+              parent=rust/"library";target=parent/"vendor"
+              s=parent.lstat()
+              if parent.resolve(strict=True)!=parent or not stat.S_ISDIR(s.st_mode) or s.st_uid!=os.getuid() or s.st_dev!=rust.stat().st_dev:
+                  raise ValueError("Unexpected vendor destination directory")
+              artifact=ram/"artifact"
+              if {p.name for p in artifact.iterdir()}!={"vendor.tar.xz","receipt.json"}:
+                  raise ValueError("Artifact content differs")
+              archive=artifact/"vendor.tar.xz";receipt=artifact/"receipt.json"
+              if archive.is_symlink() or receipt.is_symlink() or not archive.is_file() or not receipt.is_file() or receipt.stat().st_size>4096:
+                  raise ValueError("Unexpected artifact entry")
+              if json.loads(receipt.read_text())!=EXPECTED or archive.stat().st_size!=COMPRESSED or digest(archive)!=DIGEST:
+                  raise ValueError("Pinned artifact receipt, length or checksum differs")
+              tree=ram/"unpacked";tree.mkdir()
+              with tarfile.open(archive,"r:xz") as t:
+                  members=t.getmembers();seen=set();files=total=0
+                  if len(members)>4000:raise ValueError("Vendor tar count exceeds bound")
+                  for m in members:
+                      name=posixpath.normpath(m.name)
+                      if not m.name or m.name.startswith("/") or ".." in m.name.split("/") or name in seen or name=="." or not (m.isfile() or m.isdir()):
+                          raise ValueError("Unsafe or duplicate vendor tar member")
+                      seen.add(name)
+                      if m.isfile():files+=1;total+=m.size
+                  if (files,total)!=(FILES,BYTES):raise ValueError("Vendor tar inventory differs")
+                  t.extractall(tree,members=members,filter="data")
+              lock=tomllib.loads((parent/"Cargo.lock").read_text())
+              packages={f"{p['name']}-{p['version']}":p["checksum"] for p in lock["package"] if "source" in p}
+              if len(packages)!=PACKAGES or set(packages)!={p.name for p in tree.iterdir()}:
+                  raise ValueError("Vendored crate directory set differs from actual lock")
+              for name,expected in packages.items():
+                  p=tree/name;data=json.loads((p/".cargo-checksum.json").read_text())
+                  if data["package"]!=expected:raise ValueError("Crate checksum differs")
+                  for rel,value in data["files"].items():
+                      f=p/rel
+                      if not f.resolve(strict=True).is_relative_to(p) or not f.is_file() or digest(f)!=value:
+                          raise ValueError("Vendored crate file checksum differs")
+              entries=validate_tree(tree)
+              health(boot)
+              if os.path.lexists(target):
+                  if target.resolve(strict=True)!=target or not target.is_dir() or target.stat().st_dev!=s.st_dev or validate_tree(target)!=entries:
+                      raise ValueError("Existing differing vendor tree preserved")
+                  status="existing-identical"
+              else:
+                  with tempfile.TemporaryDirectory(dir=parent,prefix=".vendor-stage-") as staging:
+                      ready=Path(staging)/"ready"
+                      copy_paced(tree,ready)
+                      if validate_tree(ready)!=entries:
+                          raise ValueError("Paced vendor readback differs")
+                      health(boot)
+                      place(ready,target)
+                  status="placed"
+              health(boot)
+              print(f"stage=rust-vendor-placed-and-verified path={target} files={FILES} bytes={BYTES} packages={PACKAGES} sha256={DIGEST} status={status}",flush=True)
+          if __name__=="__main__":main()
+          PY
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$BOOT"
+          printf '%s boot=%s stage=rust-vendor-stage-postflight\n' "$(date -u +%FT%TZ)" "$BOOT"
+      - name: Clean only this run's generated tmpfs directory
+        if: always()
+        shell: bash
+        env:
+          RAM: ${{ steps.preflight.outputs.ram }}
+        run: |
+          set -euo pipefail
+          if [[ "$RAM" == /dev/shm/chromium-rust-vendor.* ]] && [[ "$(dirname "$RAM")" == /dev/shm && -d "$RAM" && ! -L "$RAM" ]]; then
+            rm -rf -- "$RAM"
+          fi
