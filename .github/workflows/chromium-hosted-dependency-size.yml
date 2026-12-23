@@ -18,30 +18,15 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - dependency: jetstream-main
-            remote: https://chromium.googlesource.com/external/github.com/WebKit/JetStream.git
-            pin: 5fb9b4915f47792e6368d54d79ba3ba85e5600cc
-          - dependency: jetstream-v2-2
-            remote: https://chromium.googlesource.com/external/github.com/WebKit/JetStream.git
-            pin: 2145cedef4ca2777b792cb0059d3400ee2a6153c
-          - dependency: jetstream-v3-0
-            remote: https://chromium.googlesource.com/external/github.com/WebKit/JetStream.git
-            pin: 06785cf861ac44855f168cbbe829278c2802e6de
-          - dependency: speedometer-main
-            remote: https://chromium.googlesource.com/external/github.com/WebKit/Speedometer.git
-            pin: f866d2b077038bc85bea5edb7bff8e05cadef0b2
-          - dependency: speedometer-v2-0
-            remote: https://chromium.googlesource.com/external/github.com/WebKit/Speedometer.git
-            pin: 732af0dfe867f8815e662ac637357e55f285dbbb
-          - dependency: speedometer-v2-1
-            remote: https://chromium.googlesource.com/external/github.com/WebKit/Speedometer.git
-            pin: 8bf7946e39e47c875c00767177197aea5727e84a
-          - dependency: speedometer-v3-0
-            remote: https://chromium.googlesource.com/external/github.com/WebKit/Speedometer.git
-            pin: 8d67f28d0281ac4330f283495b7f48286654ad7d
-          - dependency: speedometer-v3-1
-            remote: https://chromium.googlesource.com/external/github.com/WebKit/Speedometer.git
-            pin: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          - dependency: dawn-deps
+            remote: https://dawn.googlesource.com/dawn.git
+            pin: 0538bada48babf48af3401c0a34706536fd46a3d
+          - dependency: devtools-deps
+            remote: https://chromium.googlesource.com/devtools/devtools-frontend
+            pin: 40da9a2f224cd64c35cc55d804891e70885339ba
+          - dependency: webpagereplay-deps
+            remote: https://chromium.googlesource.com/webpagereplay.git
+            pin: c97b499f01fe51a4f702f8bf09abdab4a020cf5f
     steps:
       - name: Measure the exact pinned pack and tree without checkout
         shell: bash
@@ -63,9 +48,21 @@ jobs:
           git -C "$work/objects.git" config fetch.unpackLimit 1
           git -C "$work/objects.git" config pack.threads 1
           cap=134217728
+          if [[ "$DEPENDENCY" = devtools-deps ]]; then cap=268435456; fi
           printf 'stage=dependency-size-fetch-start name=%s pin=%s max_pack_bytes=%s\n' "$DEPENDENCY" "$pin" "$cap"
           timeout --kill-after=5s 90s python3 -I -B -c 'import os,resource,sys; cap=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_FSIZE,(cap,cap)); os.execvp(sys.argv[2],sys.argv[2:])' "$cap" git -C "$work/objects.git" -c http.followRedirects=false -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=20 fetch --progress --depth=1 --no-tags "$remote" "$pin"
           test "$(git -C "$work/objects.git" rev-parse --verify 'FETCH_HEAD^{commit}')" = "$pin"
+          line=$(git -C "$work/objects.git" ls-tree "$pin" -- DEPS)
+          if [[ "$line" =~ ^100644[[:space:]]blob[[:space:]]([0-9a-f]{40})[[:space:]]DEPS$ ]]; then
+            deps_blob=${BASH_REMATCH[1]}
+            deps_bytes=$(git -C "$work/objects.git" cat-file -s "$deps_blob")
+            test "$deps_bytes" -gt 0 && test "$deps_bytes" -le 262144
+            printf 'stage=dependency-deps-blob name=%s pin=%s blob=%s bytes=%s\n' "$DEPENDENCY" "$pin" "$deps_blob" "$deps_bytes"
+          elif [[ -z "$line" ]]; then
+            printf 'stage=dependency-deps-absent name=%s pin=%s\n' "$DEPENDENCY" "$pin"
+          else
+            echo 'Unexpected DEPS entry type'; exit 1
+          fi
           git -C "$work/objects.git" ls-tree -r -l -z "$pin" > "$work/tree"
           python3 -I -B - "$work" "$pin" "$DEPENDENCY" <<'PY'
           from pathlib import Path
