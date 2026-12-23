@@ -7,7 +7,7 @@ on:
         description: 'One reviewed native base source (not compilation)'
         required: true
         type: choice
-        options: [rust-native-source, llvm-native-source, crubit-native-source]
+        options: [rust-native-source, llvm-native-source, crubit-native-source, bindgen-native-source, crubit-abseil-source]
 
 permissions:
   contents: read
@@ -46,6 +46,8 @@ jobs:
             rust-native-source) target="$src/third_party/rust-src";;
             llvm-native-source) target="$src/third_party/llvm";;
             crubit-native-source) target="$src/third_party/rust-toolchain-intermediate/crubit";;
+            bindgen-native-source) target="$src/third_party/rust-toolchain-intermediate/bindgen-src";;
+            crubit-abseil-source) target="$src/third_party/rust-toolchain-intermediate/crubit-abseil-src";;
             *) exit 2;;
           esac
           test "$(realpath -m -- "$target")" = "$target"
