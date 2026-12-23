@@ -2,6 +2,15 @@ name: Chromium bounded dependency recovery
 
 on:
   workflow_dispatch:
+    inputs:
+      batch:
+        description: 'Select a reviewed dependency batch'
+        required: true
+        type: choice
+        default: graphics-small
+        options:
+          - graphics-small
+          - core-small
 
 permissions:
   contents: read
@@ -23,6 +32,7 @@ jobs:
         shell: bash
         env:
           ACTUAL_RUNNER: ${{ runner.name }}
+          DEPENDENCY_BATCH: ${{ inputs.batch }}
           GIT_OPTIONAL_LOCKS: '0'
         run: |
           set -euo pipefail
@@ -61,10 +71,16 @@ jobs:
           root = Path(sys.argv[1])
           mount_dev = root.stat().st_dev
           base_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOATIME
-          candidates = (
-              "src/third_party/farmhash/src",
-              "src/third_party/readability/src",
-          )
+          batches = {
+              "core-small": ("src/third_party/farmhash/src", "src/third_party/readability/src"),
+              "graphics-small": ("src/third_party/libva-fake-driver/src",
+                                 "src/third_party/wayland-protocols/src",
+                                 "src/third_party/ots/src"),
+          }
+          batch_name = os.getenv("DEPENDENCY_BATCH", "")
+          if batch_name not in batches:
+              raise SystemExit("Unknown review batch")
+          candidates = batches[batch_name]
 
           def pinned_plan():
               tempfile.tempdir = "/dev/shm"
@@ -158,6 +174,7 @@ jobs:
 
           def low_limits():
               resource.setrlimit(resource.RLIMIT_FSIZE, (8 * 1024**2, 8 * 1024**2))
+              resource.setrlimit(resource.RLIMIT_AS, (512 * 1024**2, 512 * 1024**2))
 
 
           def restore(name, remote, pin):
@@ -214,6 +231,25 @@ jobs:
                       git("fetch", "--progress", "--no-tags", "--depth=1", "origin", pin, timeout=30)
                       if git("rev-parse", "--verify", "FETCH_HEAD^{commit}") != pin:
                           raise SystemExit("Fetched dependency pin mismatch")
+                      manifest = git("ls-tree", "-r", "-l", "-z", pin)
+                      payload_bytes = 0
+                      file_count = 0
+                      for rec in manifest.split("\x00"):
+                          if not rec:
+                              continue
+                          header, tab, _ = rec.partition("\t")
+                          if not tab:
+                              raise ValueError("unexpected staged tree manifest")
+                          mode, kind, oid, size = header.split()
+                          if kind == "commit" and mode == "160000":
+                              continue
+                          if kind != "blob" or not size.isdecimal():
+                              raise ValueError("unexpected staged tree entry")
+                          payload_bytes += int(size)
+                          file_count += 1
+                          if payload_bytes > 24 * 1024**2 or file_count > 10000:
+                              raise ValueError("staged tree exceeds this recovery batch budget")
+                      print(f"stage=dependency-tree-size path={name} bytes={payload_bytes} files={file_count}", flush=True)
                       git("checkout", "-q", "--detach", pin)
                       if git("rev-parse", "--verify", "HEAD") != pin or git("status", "--porcelain", "--untracked-files=no"):
                           raise SystemExit("Staged dependency checkout did not verify clean")
