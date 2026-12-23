@@ -25,6 +25,13 @@ on:
           - ots-medium
           - staged-ots
           - staged-expat
+          - staged-openscreen
+          - staged-crabbyavif
+          - staged-breakpad
+          - staged-webvr-info
+          - staged-openh264
+          - staged-nlohmann-json
+          - staged-canvas-bench
           - staged-openh264rs
           - staged-angle
           - staged-icu
@@ -104,6 +111,13 @@ jobs:
           mount_dev = root.stat().st_dev
           base_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOATIME
           batches = {
+              "staged-openscreen": ("src/third_party/openscreen/src",),
+              "staged-crabbyavif": ("src/third_party/crabbyavif/src",),
+              "staged-breakpad": ("src/third_party/breakpad/breakpad",),
+              "staged-webvr-info": ("src/chrome/test/data/xr/webvr_info",),
+              "staged-openh264": ("src/third_party/openh264/src",),
+              "staged-nlohmann-json": ("src/third_party/nlohmann_json/src",),
+              "staged-canvas-bench": ("src/chrome/test/data/perf/canvas_bench",),
               "inventory-small-i": ["src/third_party/flatbuffers/src","src/third_party/highway/src","src/third_party/libc++abi/src","src/third_party/libphonenumber/src","src/third_party/ml_drift/src","src/third_party/spirv-cross/src","src/third_party/vulkan-loader/src","src/third_party/vulkan-tools/src","src/third_party/federated_compute/src","src/third_party/ink/src","src/third_party/oak/src","src/third_party/glslang/src"],
               "inventory-small-j": ["src/third_party/crossbench","src/third_party/crossbench-web-tests","src/third_party/sqlite/src","src/third_party/libc++/src","src/third_party/llvm-libc/src","src/third_party/webpagereplay","src/third_party/xnnpack/src","src/third_party/litert/src","src/third_party/spirv-tools/src","src/third_party/nearby/src","src/third_party/vulkan-deps","src/third_party/vulkan-validation-layers/src"],
               "staged-openh264rs": ("src/third_party/openh264rs/src",),
@@ -134,8 +148,15 @@ jobs:
           if batch_name not in batches:
               raise SystemExit("Unknown review batch")
           candidates = batches[batch_name]
-          # Hosted runs 51224227723, 51226005609 and 51227302026 verified the exact pinned full trees.
+          # Hosted runs 51224227723, 51226005609 51227302026 and 51227738026 verified the exact pinned full trees.
           profiles = {
+              "staged-openscreen": (17, 38979554, 3000, 9609474, 56, "https://chromium.googlesource.com/openscreen", "f054d85ef869fc3bb267a11abe36f038b6cd8e5c"),
+              "staged-crabbyavif": (26, 34086625, 390, 4631799, 59, "https://chromium.googlesource.com/external/github.com/webmproject/CrabbyAvif.git", "c6cd4481e0da25645fdaa5cfa8c76ebfbd7c3b66"),
+              "staged-breakpad": (7, 30028232, 927, 2263852, 38, "https://chromium.googlesource.com/breakpad/breakpad.git", "94c818ea27482d8a8d32b0c8de50cbca0270db9a"),
+              "staged-webvr-info": (96, 97260882, 77, 78837167, 192, "https://chromium.googlesource.com/external/github.com/toji/webvr.info.git", "c58ae99b9ff9e2aa4c524633519570bf33536248"),
+              "staged-openh264": (60, 72738440, 742, 19911977, 133, "https://chromium.googlesource.com/external/github.com/cisco/openh264", "1bca62311e447fd9c39fc93de2c4b96cd5ce971c"),
+              "staged-nlohmann-json": (10, 15958746, 1163, 1715973, 26, "https://chromium.googlesource.com/external/github.com/nlohmann/json.git", "55f93686c01528224f448c19128836e7df245f72"),
+              "staged-canvas-bench": (20, 19422875, 405, 55289, 41, "https://chromium.googlesource.com/chromium/canvas_bench.git", "a7b40ea5ae0239517d78845a5fc9b12976bfc732"),
               "staged-openh264rs": (12, 15220992, 252, 863560, 28, "https://chromium.googlesource.com/chromium/third_party/openh264rs.git", "2449f95940a399df7dc6369b71341b7588dfda8c"),
               "staged-angle": (20, 104074431, 4080, 21102898, 121, "https://chromium.googlesource.com/angle/angle.git", "a7c669049dfa4981aa817c3132148d7e765645e2"),
               "staged-icu": (56, 227869448, 7125, 11124032, 280, "https://chromium.googlesource.com/chromium/deps/icu.git", "d3c612f4414600bd06a68db89944df130b5bc248"),
@@ -383,7 +404,7 @@ jobs:
                           if payload_bytes > (measured[1] if measured else 24 * mib) or file_count > (measured[2] if measured else 10000):
                               raise ValueError("staged tree exceeds this recovery batch budget")
                       print(f"stage=dependency-tree-size path={name} bytes={payload_bytes} files={file_count} nested_gitlinks={nested}", flush=True)
-                      expected_nested = 77 if batch_name == "staged-angle" else 0
+                      expected_nested = {"staged-angle": 77, "staged-openscreen": 25, "staged-breakpad": 2}.get(batch_name, 0)
                       if measured and ((payload_bytes, file_count, largest) != measured[1:4] or nested != expected_nested):
                           raise ValueError("Fetched tree differs from hosted size receipt")
                       git("checkout", "-q", "--detach", pin, timeout=20 if measured else 5)
