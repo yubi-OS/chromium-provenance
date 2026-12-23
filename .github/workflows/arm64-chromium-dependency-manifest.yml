@@ -14,6 +14,7 @@ on:
           - openscreen
           - host-tools
           - host-package-plan
+          - native-toolchain-plan
 
 permissions:
   contents: read
@@ -59,6 +60,50 @@ jobs:
             test -f "$path" && test ! -L "$path"
             test "$(git hash-object --no-filters -- "$path")" = "${pair#*:}"
           done
+          if [ "$MANIFEST_SCOPE" = native-toolchain-plan ]; then
+            for tool in cc c++ gcc g++ clang cmake ninja make pkg-config curl rsync xz gzip patch python3 llvm-ar; do
+              if command -v "$tool" >/dev/null; then
+                printf 'stage=native-toolchain-command name=%s status=present\n' "$tool"
+              else
+                printf 'stage=native-toolchain-command name=%s status=missing\n' "$tool"
+              fi
+            done
+            LC_ALL=C dpkg-query -W -f='${Package} ${Version} ${db:Status-Abbrev}\n' build-essential clang cmake pkg-config pkgconf libssl-dev zlib1g-dev libxml2-dev libzstd-dev libncurses-dev python3-dev libedit-dev rsync 2>/dev/null || true
+            timeout --kill-after=2s 10s python3 -I -B - "$root" <<'NATIVE_PLAN'
+          import os
+          import shutil
+          import stat
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          dev = root.stat().st_dev
+          prefixes = ("src/third_party/rust-src", "src/third_party/rust-toolchain",
+                      "src/third_party/rust-toolchain-intermediate", "src/third_party/llvm",
+                      "src/third_party/llvm-bootstrap", "src/buildtools/linux64-format",
+                      "src/out/arm64-release", "toolchain-cache")
+          for rel in prefixes:
+              path = root / rel
+              try:
+                  info = path.lstat()
+                  if (path.resolve(strict=True) != path or not stat.S_ISDIR(info.st_mode)
+                          or info.st_uid != os.getuid() or info.st_dev != dev):
+                      state = "preserve-unexpected-type-owner-link-or-mount"
+                  else:
+                      with os.scandir(path) as entries:
+                          state = "empty" if next(entries, None) is None else "nonempty-preserve-and-review"
+              except FileNotFoundError:
+                  state = "absent"
+              except (OSError, RuntimeError):
+                  state = "unreadable"
+              print(f"stage=native-toolchain-path path={rel} status={state}", flush=True)
+          print(f"stage=native-toolchain-capacity sd_free={shutil.disk_usage(root).free} tmpfs_free={shutil.disk_usage('/dev/shm').free}", flush=True)
+          NATIVE_PLAN
+            test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+            test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+            printf '%s boot=%s stage=native-toolchain-plan-complete\n' "$(date -u +%FT%TZ)" "$boot"
+            exit 0
+          fi
           if [ "$MANIFEST_SCOPE" = host-package-plan ]; then
             test "$(dpkg --print-architecture)" = arm64
             for dir in / /usr/bin /var/lib/dpkg /var/cache/apt /tmp; do
