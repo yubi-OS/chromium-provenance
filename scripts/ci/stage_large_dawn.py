@@ -37,6 +37,21 @@ def set_profile(name):
     global PIN, REMOTE, EXPECTED, RELPATH, SLUG, PACK_LIMIT, META_LIMIT, SPLIT_FINAL, MAX_CHUNK_BYTES, OVERSIZED, PARENT
     if name == "dawn":
         return
+    if name in {"dawn-egl-registry", "dawn-opengl-registry", "dawn-directx-headers", "dawn-directx-shader-compiler", "dawn-glfw3", "dawn-webgpu-cts", "dawn-webgpu-headers"}:
+        profile = {
+            "dawn-egl-registry": ("8e56e86e65687697ef54114cdb1afabdfac756bf", "https://chromium.googlesource.com/external/github.com/KhronosGroup/EGL-Registry", (7175594, 393, 516479, 0), "third_party/dawn/third_party/EGL-Registry/src", 4, 8, False),
+            "dawn-opengl-registry": ("6af574a14089ccfee87efe230ebcdd8742859813", "https://chromium.googlesource.com/external/github.com/KhronosGroup/OpenGL-Registry", (182913863, 1355, 5520366, 0), "third_party/dawn/third_party/OpenGL-Registry/src", 112, 128, True),
+            "dawn-directx-headers": ("980971e835876dc0cde415e8f9bc646e64667bf7", "https://chromium.googlesource.com/external/github.com/microsoft/DirectX-Headers", (2643988, 44, 1093677, 0), "third_party/dawn/third_party/directx-headers/src", 1, 4, False),
+            "dawn-directx-shader-compiler": ("189726d8834fb390320dfbc4749d0c64a0e89e83", "https://chromium.googlesource.com/external/github.com/microsoft/DirectXShaderCompiler", (127717449, 18499, 1552384, 3), "third_party/dawn/third_party/directx-shader-compiler/src", 32, 40, True),
+            "dawn-glfw3": ("92dcf4ce74f2e2554a98fea09be7c705c17daa5a", "https://chromium.googlesource.com/external/github.com/glfw/glfw", (4861696, 165, 990828, 0), "third_party/dawn/third_party/glfw3/src", 2, 4, False),
+            "dawn-webgpu-cts": ("d116bcccd1833369fa3715a6df503c0dd9b0d7fa", "https://chromium.googlesource.com/external/github.com/gpuweb/cts", (57812881, 1330, 5530040, 0), "third_party/dawn/third_party/webgpu-cts", 8, 16, False),
+            "dawn-webgpu-headers": ("a1dc77409bb2b8bd80540cbf4b8db219e123e909", "https://chromium.googlesource.com/external/github.com/webgpu-native/webgpu-headers", (782597, 46, 260037, 0), "third_party/dawn/third_party/webgpu-headers/src", 1, 2, False),
+        }[name]
+        PIN, REMOTE, EXPECTED, RELPATH, pack_mib, meta_mib, SPLIT_FINAL = profile
+        SLUG = name
+        PACK_LIMIT, META_LIMIT = pack_mib * MIB, meta_mib * MIB
+        PARENT = ("third_party/dawn", "0538bada48babf48af3401c0a34706536fd46a3d", "e7c87600bed74a02c153e1fbc0d430fe9386fb92")
+        return
     if name == "swiftshader":
         PIN = "cddb5c91b23ff70a1f607ea31610aa0d7f4b5ad5"
         REMOTE = "https://swiftshader.googlesource.com/SwiftShader.git"
