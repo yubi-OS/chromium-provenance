@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""Resume the bounded Dawn checkout without changing its Chromium placeholder until verified."""
+import ctypes
+import hashlib
+import json
+import os
+import posixpath
+import re
+import resource
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import NamedTuple
+
+PIN = "0538bada48babf48af3401c0a34706536fd46a3d"
+ROOT_PIN = "320e043c27115e490236803d38a3bac84239eff5"
+REMOTE = "https://dawn.googlesource.com/dawn.git"
+MIB = 1024 * 1024
+EXPECTED = (272728064, 86185, 44834447, 66)
+MAX_CHUNK_BYTES = 64 * MIB
+MAX_CHUNK_FILES = 12000
+RATE = 3 * MIB
+OBJECT = re.compile(b"[0-9a-f]{40}")
+
+class Entry(NamedTuple):
+    mode: str
+    oid: str
+    size: int
+    name: str
+
+def git(repo, *args, **options):
+    return subprocess.run(["git", "-C", str(repo), "-c", "core.preloadIndex=false",
+                           "-c", "index.threads=1", "-c", "pack.threads=1",
+                           "-c", "http.followRedirects=false", *args],
+                          check=True, **options)
+
+def health(boot):
+    if (Path("/proc/sys/kernel/random/boot_id").read_text().strip() != boot
+            or Path("/sys/fs/ext4/mmcblk0p1/errors_count").read_text().strip() != "0"):
+        raise ValueError("Unexpected host reboot or filesystem errors")
+
+def fetch(repo):
+    repo.mkdir()
+    git(repo, "init", "-q", "--template=", timeout=8)
+    def bound():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (48 * MIB, 48 * MIB))
+    git(repo, "-c", "fetch.unpackLimit=1", "-c", "gc.auto=0", "fetch",
+        "--depth=1", "--no-tags", REMOTE, PIN, timeout=65, preexec_fn=bound)
+    head = git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}", timeout=5,
+               stdout=subprocess.PIPE).stdout.strip()
+    if head.decode("ascii") != PIN:
+        raise ValueError("Fetch did not yield exact Dawn commit")
+    (repo / ".git/HEAD").write_text(PIN + "\n")
+    git(repo, "read-tree", PIN, timeout=20)
+
+def tree_plan(raw):
+    if not 0 < len(raw) <= 20 * MIB:
+        raise ValueError("Dawn tree metadata bound exceeded")
+    seen = set()
+    entries = []
+    totals = [0, 0, 0, 0]
+    for line in raw.split(b"\0"):
+        if not line:
+            continue
+        header, tab, key = line.partition(b"\t")
+        if not tab:
+            raise ValueError("Malformed git tree record")
+        mode, kind, sha, size = header.split()
+        name = key.decode("utf-8", errors="strict")
+        if (not name or len(name) > 1024 or name in seen or not OBJECT.fullmatch(sha)
+                or any(p in {"", ".", "..", ".git"} for p in name.split("/"))):
+            raise ValueError("Unsafe or duplicate git tree path")
+        seen.add(name)
+        if mode == b"160000" and kind == b"commit" and size == b"-":
+            amount = 0
+            totals[3] += 1
+        elif mode in (b"100644", b"100755", b"120000") and kind == b"blob" and size.isdigit():
+            amount = int(size)
+            if amount > EXPECTED[2] or (mode == b"120000" and amount > 4096):
+                raise ValueError("Blob exceeds exact verified bound")
+            totals[0] += amount
+            totals[1] += 1
+            totals[2] = max(totals[2], amount)
+        else:
+            raise ValueError("Unexpected Dawn tree object")
+        entries.append(Entry(mode.decode(), sha.decode(), amount, name))
+    if tuple(totals) != EXPECTED:
+        raise ValueError(f"Dawn tree size/entry counts differ from hosted evidence: {totals}")
+    return entries
+
+def groups(entries):
+    current = []
+    data = 0
+    for entry in entries:
+        if current and (data + entry.size > MAX_CHUNK_BYTES or len(current) >= MAX_CHUNK_FILES):
+            yield current
+            current, data = [], 0
+        current.append(entry)
+        data += entry.size
+    if current:
+        yield current
+
+def safe_dir(path, dev, create=True):
+    if create and not os.path.lexists(path):
+        try:
+            path.mkdir(mode=0o755)
+        except FileExistsError:
+            pass
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_dev != dev:
+        raise ValueError("Recovery path is not an owned real same-device directory")
+    return info
+
+def blob_hash(data):
+    return hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+
+def safe_link(entry, raw):
+    value = os.fsdecode(raw)
+    target = posixpath.normpath(posixpath.join(posixpath.dirname(entry.name), value))
+    if not value or "\0" in value or value.startswith("/") or target == ".." or target.startswith("../"):
+        raise ValueError("Dawn symlink escapes recovery root")
+    return value
+
+def existing(entry, path, dev):
+    if not os.path.lexists(path):
+        return False
+    info = path.lstat()
+    if info.st_dev != dev or info.st_uid != os.getuid():
+        raise ValueError("Recovery content crosses ownership or mount boundary")
+    if entry.mode == "160000":
+        if not stat.S_ISDIR(info.st_mode) or next(path.iterdir(), None) is not None:
+            raise ValueError("Nested placeholder was modified")
+    elif entry.mode == "120000":
+        if not stat.S_ISLNK(info.st_mode):
+            raise ValueError("Recovered link was replaced")
+        raw = os.fsencode(os.readlink(path))
+        safe_link(entry, raw)
+        if blob_hash(raw) != entry.oid:
+            raise ValueError("Recovered link does not match pinned object")
+    else:
+        if (not stat.S_ISREG(info.st_mode) or info.st_size != entry.size
+                or bool(info.st_mode & stat.S_IXUSR) != (entry.mode == "100755")):
+            raise ValueError("Recovered file type/size/mode differs")
+        h = hashlib.sha1(f"blob {entry.size}\0".encode())
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            actual = os.fstat(f.fileno())
+            if (actual.st_dev, actual.st_ino, actual.st_size) != (info.st_dev, info.st_ino, info.st_size):
+                raise ValueError("Recovered file changed before readback")
+            for block in iter(lambda: f.read(MIB // 4), b""):
+                h.update(block)
+        if h.hexdigest() != entry.oid:
+            raise ValueError("Recovered file differs from pinned object")
+    return True
+
+def destination(ready, name, dev):
+    parent = ready
+    p = name.split("/")
+    for name in p[:-1]:
+        parent /= name
+        safe_dir(parent, dev)
+    return parent / p[-1]
+
+class Pace:
+    def __init__(self):
+        self.start = time.monotonic()
+        self.bytes = self.entries = 0
+
+    def content(self, amount):
+        self.bytes += amount
+        time.sleep(max(0, self.bytes / RATE - (time.monotonic() - self.start)))
+
+    def entry(self):
+        self.entries += 1
+        time.sleep(max(0, self.entries / 500 - (time.monotonic() - self.start)))
+
+def readblob(proc, entry, consume):
+    proc.stdin.write(entry.oid.encode() + b"\n")
+    proc.stdin.flush()
+    header = proc.stdout.readline(200).split()
+    if header != [entry.oid.encode(), b"blob", str(entry.size).encode()]:
+        raise ValueError("Unexpected blob feeder framing")
+    remain = entry.size
+    h = hashlib.sha1(f"blob {remain}\0".encode())
+    while remain:
+        data = proc.stdout.read(min(remain, MIB // 4))
+        if not data:
+            raise IOError("Short pinned blob")
+        remain -= len(data)
+        h.update(data)
+        consume(data)
+    if proc.stdout.read(1) != b"\n" or h.hexdigest() != entry.oid:
+        raise ValueError("Blob digest/framing differs")
+
+def put(proc, entry, target, dev, pace, temps):
+    pace.entry()
+    if existing(entry, target, dev):
+        return
+    if entry.mode == "160000":
+        target.mkdir(mode=0o755)
+        return
+    if entry.mode == "120000":
+        acc = bytearray()
+        readblob(proc, entry, acc.extend)
+        target.symlink_to(safe_link(entry, bytes(acc)))
+    else:
+        fd, name = tempfile.mkstemp(prefix="blob.", dir=temps)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                def copy(block):
+                    pace.content(len(block))
+                    if f.write(block) != len(block):
+                        raise IOError("Short paced write")
+                readblob(proc, entry, copy)
+            os.chmod(name, 0o755 if entry.mode == "100755" else 0o644)
+            os.link(name, target, follow_symlinks=False)
+        finally:
+            os.unlink(name)
+    if not existing(entry, target, dev):
+        raise ValueError("Placed file not visible after write")
+
+def text_record(path, expected):
+    if os.path.lexists(path):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 4096:
+            raise ValueError("Unexpected recovery receipt")
+        if path.read_text() != expected:
+            raise ValueError("Recovery receipt differs from pinned plan")
+        return True
+    return False
+
+def write_record(path, content):
+    fd, name = tempfile.mkstemp(prefix=".receipt.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.link(name, path, follow_symlinks=False)
+    finally:
+        os.unlink(name)
+
+def install_git(repo, ready, scratch, dev, boot):
+    temp = Path(tempfile.mkdtemp(prefix="git-stage.", dir=scratch))
+    paced = Pace()
+    def copy(a, b):
+        if not stat.S_ISREG(os.stat(a, follow_symlinks=False).st_mode):
+            raise ValueError("Unexpected temporary Git file type")
+        with open(a, "rb") as source, open(b, "xb") as target:
+            for chunk in iter(lambda: source.read(MIB // 4), b""):
+                if paced.bytes + len(chunk) > 64 * MIB:
+                    raise ValueError("Dawn Git metadata exceeds measured staging allowance")
+                paced.content(len(chunk))
+                if target.write(chunk) != len(chunk):
+                    raise IOError("Short Git metadata copy")
+        return b
+    try:
+        shutil.copytree(repo / ".git", temp / "data", symlinks=True, copy_function=copy)
+        health(boot)
+        if os.path.lexists(ready / ".git"):
+            raise ValueError("Unexpected preexisting staged Git metadata")
+        os.rename(temp / "data", ready / ".git")
+    finally:
+        shutil.rmtree(temp)
+    head = git(ready, "rev-parse", "--verify", "HEAD", stdout=subprocess.PIPE,
+               timeout=8).stdout.strip()
+    if head.decode("ascii") != PIN:
+        raise ValueError("Staged detached HEAD does not match Dawn pin")
+    git(ready, "diff-index", "--cached", "--quiet", PIN, "--", timeout=12)
+    print(f"stage=dawn-git-metadata-verified bytes={paced.bytes}", flush=True)
+
+def main(root, boot):
+    src = root / "src"
+    dest = src / "third_party/dawn"
+    dev = src.stat().st_dev
+    safe_dir(dest.parent, dev, False)
+    original = safe_dir(dest, dev, False)
+    if next(dest.iterdir(), None) is not None:
+        raise ValueError("Dawn destination is not an empty placeholder; preserved")
+    link = git(src, "ls-tree", "-z", ROOT_PIN, "--", "third_party/dawn",
+               stdout=subprocess.PIPE, timeout=6).stdout
+    if link != f"160000 commit {PIN}\tthird_party/dawn\0".encode():
+        raise ValueError("Chromium pinned root Git tree disagrees with Dawn checkout plan")
+    scratch = root / f".chromium-dawn-stage-{PIN}"
+    if not os.path.lexists(scratch):
+        scratch.mkdir(mode=0o700)
+    info = safe_dir(scratch, dev, False)
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError("Recovery scratch mode changed")
+    ready = scratch / "ready"
+    safe_dir(ready, dev)
+    if os.path.lexists(ready / ".git"):
+        raise ValueError("Previous metadata finalization interrupted; verify before touching")
+    health(boot)
+    with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="chromium-dawn-fetch.") as td:
+        repo = Path(td) / "dawn"
+        fetch(repo)
+        raw = git(repo, "ls-tree", "-r", "-l", "-z", PIN, timeout=15,
+                  stdout=subprocess.PIPE).stdout
+        entries = tree_plan(raw)
+        batch = list(groups(entries))
+        stamp = json.dumps({"pin": PIN, "listing": hashlib.sha256(raw).hexdigest(),
+                            "device": original.st_dev, "inode": original.st_ino, "chunks": len(batch)}, sort_keys=True)
+        if not text_record(scratch / "plan.json", stamp):
+            if next(ready.iterdir(), None) is not None:
+                raise ValueError("Unrecognized prior recovery data preserved")
+            write_record(scratch / "plan.json", stamp)
+        todo = []
+        for ix, group in enumerate(batch):
+            receipt = json.dumps({"plan": stamp, "index": ix, "entries": len(group),
+                                  "bytes": sum(x.size for x in group)}, sort_keys=True)
+            path = scratch / f"done-{ix:03d}.json"
+            if not text_record(path, receipt):
+                todo.append((ix, group, path, receipt))
+        print(f"stage=dawn-recovery-resume total_chunks={len(batch)} remaining_chunks={len(todo)}", flush=True)
+        pace = Pace()
+        with tempfile.TemporaryDirectory(dir=scratch, prefix=".attempt.") as temps:
+            proc = subprocess.Popen(["git", "-C", str(repo), "cat-file", "--batch"],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            try:
+                for ix, group, receipt_path, receipt in todo[:2]:
+                    health(boot)
+                    for j, entry in enumerate(group):
+                        if j % 256 == 0:
+                            health(boot)
+                        put(proc, entry, destination(ready, entry.name, dev), dev, pace, Path(temps))
+                    health(boot)
+                    write_record(receipt_path, receipt)
+                    print(f"stage=dawn-chunk-verified chunk={ix} entries={len(group)} bytes={sum(x.size for x in group)}", flush=True)
+            finally:
+                proc.stdin.close()
+                if proc.wait(timeout=10):
+                    raise ValueError("Pinned object feeder failed")
+        if len(todo) > 2:
+            print(f"stage=dawn-deferred remaining_chunks={len(todo)-2} paced_bytes={pace.bytes}", flush=True)
+            return
+        health(boot)
+        install_git(repo, ready, scratch, dev, boot)
+        now = safe_dir(dest, dev, False)
+        if now.st_ino != original.st_ino or next(dest.iterdir(), None) is not None:
+            raise ValueError("Dawn placeholder changed, not replacing it")
+        os.rename(ready, dest)
+        head = git(dest, "rev-parse", "--verify", "HEAD", stdout=subprocess.PIPE,
+                   timeout=8).stdout.strip()
+        if head.decode("ascii") != PIN:
+            raise ValueError("Placed Dawn HEAD differs")
+        health(boot)
+        print(f"stage=dependency-placed-and-verified path=src/third_party/dawn pin={PIN}", flush=True)
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]), sys.argv[2])
