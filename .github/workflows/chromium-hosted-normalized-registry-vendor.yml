@@ -1,0 +1,47 @@
+name: Chromium hosted normalized registry vendor
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  normalize:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include: [{"batch":0,"artifact_id":"17695018267"},{"batch":1,"artifact_id":"17696150750"},{"batch":2,"artifact_id":"17695535846"},{"batch":3,"artifact_id":"17694193526"},{"batch":4,"artifact_id":"17694983967"},{"batch":5,"artifact_id":"17694989032"},{"batch":6,"artifact_id":"17695331053"},{"batch":7,"artifact_id":"17695302605"},{"batch":8,"artifact_id":"17695576332"},{"batch":9,"artifact_id":"17695376131"},{"batch":10,"artifact_id":"17696275480"},{"batch":11,"artifact_id":"17695786716"},{"batch":12,"artifact_id":"17694877401"},{"batch":13,"artifact_id":"17694003905"},{"batch":14,"artifact_id":"17695976312"},{"batch":15,"artifact_id":"17694258051"},{"batch":16,"artifact_id":"17695960462"},{"batch":17,"artifact_id":"17695431359"},{"batch":18,"artifact_id":"17693499117"},{"batch":19,"artifact_id":"17694742129"},{"batch":20,"artifact_id":"17694784316"},{"batch":21,"artifact_id":"17695861049"},{"batch":22,"artifact_id":"17695976441"},{"batch":23,"artifact_id":"17694797530"},{"batch":24,"artifact_id":"17696365532"},{"batch":25,"artifact_id":"17694954271"}]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Download one exact immutable mirror ZIP, without extraction
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ matrix.artifact_id }}
+          github-token: ${{ github.token }}
+          repository: yubi-OS/chromium-provenance
+          run-id: 51409706837
+          skip-decompress: true
+          digest-mismatch: error
+          merge-multiple: true
+          path: ${{ runner.temp }}/native-crate-raw
+      - name: Verify immutable ZIP and crate digests, normalize directory source without executing it
+        env:
+          BATCH: ${{ matrix.batch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/ci/normalize_native_locked_crates.py scripts/ci/native-lock-manifest.json scripts/ci/native-crate-artifacts.json "$BATCH" "$RUNNER_TEMP/native-crate-raw" "$RUNNER_TEMP/native-registry-vendor"
+      - name: Preserve validated vendor payload as private workflow artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: chromium-159-native-registry-vendor-${{ matrix.batch }}
+          path: ${{ runner.temp }}/native-registry-vendor
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
