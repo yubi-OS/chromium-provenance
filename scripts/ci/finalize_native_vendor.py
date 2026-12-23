@@ -103,10 +103,12 @@ def main(root,lockpath,mappath,boot):
     home=rust/'cargo-home';vlink=rust/'vendor'
     root_config=config(vlink)
     lib_config=config(stdlib,False)
-    # Keep the reviewed Chromium template, including x86 host flags, and add the exact ARM64 host equivalent.
-    home_config=(string.Template(tpl.decode()).substitute(DEBIAN_SYSROOT=str(sysroot))+'\n[host.aarch64-unknown-linux-gnu]\nrustflags = ["-Clink-arg=--sysroot='+str(sysroot)+'"]\n\n').encode()+root_config
+    # The exact 0039 ARM64 build_rust path deliberately leaves debian_sysroot=None
+    # and links native system glibc/OpenSSL. Do not inject the bullseye sysroot
+    # into ARM64 Rust host artifacts; retain only the upstream x86 template.
+    home_config=(string.Template(tpl.decode()).substitute(DEBIAN_SYSROOT=str(sysroot))+'\n\n').encode()+root_config
     parsed=tomllib.loads(home_config.decode())
-    if parsed['host']['aarch64-unknown-linux-gnu']['rustflags']!=['-Clink-arg=--sysroot='+str(sysroot)] or parsed['net']['offline']!=True:raise ValueError('Cargo config did not render')
+    if 'aarch64-unknown-linux-gnu' in parsed.get('host',{}) or parsed['net']['offline']!=True:raise ValueError('Native host Cargo config did not render')
     targets={rust/'.cargo/config.toml':root_config,lib/'.cargo/config.toml':lib_config,home/'config.toml':home_config}
     if os.path.lexists(vlink):
         if not vlink.is_symlink() or os.readlink(vlink)!=str(vendor) or vlink.resolve()!=vendor:raise ValueError('Existing vendor path differs')
