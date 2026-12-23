@@ -18,27 +18,42 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - dependency: openh264
-            remote: https://chromium.googlesource.com/external/github.com/cisco/openh264
-            pin: 1bca62311e447fd9c39fc93de2c4b96cd5ce971c
-          - dependency: openscreen
-            remote: https://chromium.googlesource.com/openscreen
-            pin: f054d85ef869fc3bb267a11abe36f038b6cd8e5c
-          - dependency: canvas-bench
-            remote: https://chromium.googlesource.com/chromium/canvas_bench.git
-            pin: a7b40ea5ae0239517d78845a5fc9b12976bfc732
-          - dependency: webvr-info
-            remote: https://chromium.googlesource.com/external/github.com/toji/webvr.info.git
-            pin: c58ae99b9ff9e2aa4c524633519570bf33536248
-          - dependency: breakpad
-            remote: https://chromium.googlesource.com/breakpad/breakpad.git
-            pin: 94c818ea27482d8a8d32b0c8de50cbca0270db9a
-          - dependency: crabbyavif
-            remote: https://chromium.googlesource.com/external/github.com/webmproject/CrabbyAvif.git
-            pin: c6cd4481e0da25645fdaa5cfa8c76ebfbd7c3b66
-          - dependency: nlohmann-json
-            remote: https://chromium.googlesource.com/external/github.com/nlohmann/json.git
-            pin: 55f93686c01528224f448c19128836e7df245f72
+          - dependency: quiche
+            remote: https://quiche.googlesource.com/quiche.git
+            pin: ac027f3065b8dcdf268386040785a5dc759f79a9
+          - dependency: boringssl
+            remote: https://boringssl.googlesource.com/boringssl.git
+            pin: 7968531b8f882e3ab4c38fac8d8674231f40442e
+          - dependency: dawn
+            remote: https://dawn.googlesource.com/dawn.git
+            pin: 0538bada48babf48af3401c0a34706536fd46a3d
+          - dependency: libaom
+            remote: https://aomedia.googlesource.com/aom.git
+            pin: 2187a67588dff3fff499bed8068de15229b5327e
+          - dependency: pdfium
+            remote: https://pdfium.googlesource.com/pdfium.git
+            pin: 0e1e2a6f7b72d979f6771d922c61c3c52323632a
+          - dependency: skia
+            remote: https://skia.googlesource.com/skia.git
+            pin: 9512aca3e71f1f5b9d8148e3936b43e7213d3c91
+          - dependency: swiftshader
+            remote: https://swiftshader.googlesource.com/SwiftShader.git
+            pin: cddb5c91b23ff70a1f607ea31610aa0d7f4b5ad5
+          - dependency: webrtc
+            remote: https://webrtc.googlesource.com/src.git
+            pin: e4a7ca72d35873b589b3b5cb85bb016c60b2534d
+          - dependency: wuffs
+            remote: https://skia.googlesource.com/external/github.com/google/wuffs-mirror-release-c.git
+            pin: 3bbda65fd6e7266f6cd80bc48f0c7ebce4e8f24b
+          - dependency: sqlite
+            remote: https://chromium.googlesource.com/chromium/deps/sqlite.git
+            pin: c1172ac3c91edb02a86ea9ce479ef5b5fe5c6f34
+          - dependency: libcxx
+            remote: https://chromium.googlesource.com/external/github.com/llvm/llvm-project/libcxx.git
+            pin: def01bd012f56d2fd8f5e2dc75dc28a846ab9cdb
+          - dependency: devtools-frontend
+            remote: https://chromium.googlesource.com/devtools/devtools-frontend
+            pin: 40da9a2f224cd64c35cc55d804891e70885339ba
     steps:
       - name: Measure the exact pinned pack and tree without checkout
         shell: bash
