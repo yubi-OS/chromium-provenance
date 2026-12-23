@@ -12,6 +12,7 @@ on:
           - root
           - angle
           - openscreen
+          - host-tools
 
 permissions:
   contents: read
@@ -57,6 +58,73 @@ jobs:
             test -f "$path" && test ! -L "$path"
             test "$(git hash-object --no-filters -- "$path")" = "${pair#*:}"
           done
+          if [ "$MANIFEST_SCOPE" = host-tools ]; then
+            timeout --kill-after=2s 12s nice -n 19 ionice -c3 python3 -I -B - "$root/src" <<'HOST_TOOLS'
+          import os
+          import stat
+          import sys
+          from pathlib import Path
+
+          src = Path(sys.argv[1])
+          expected = {
+              "buildtools/linux64/gn": None,
+              "third_party/node/linux/node-linux-x64/bin/node": "/usr/bin/node",
+              "third_party/typescript/linux-amd64/src/lib/tsc": None,
+              "third_party/gperf/cipd/bin/gperf": "/usr/bin/gperf",
+              "third_party/rust-toolchain-intermediate/llvm-host-install/bin/clang": None,
+              "third_party/rust-toolchain/bin/rustc": None,
+          }
+
+          def status(path, allowed, in_checkout):
+              try:
+                  actual = path.resolve(strict=True)
+                  if actual != path and (allowed is None or actual != Path(allowed)):
+                      return "unexpected-link"
+                  st = actual.stat(follow_symlinks=False)
+                  if not stat.S_ISREG(st.st_mode):
+                      return "unexpected-type"
+                  if in_checkout and actual == path and st.st_dev != src.stat().st_dev:
+                      return "unexpected-mount"
+                  if not (st.st_mode & 0o111):
+                      return "not-executable"
+                  fd = os.open(actual, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                  with os.fdopen(fd, "rb") as file:
+                      now = os.fstat(file.fileno())
+                      if not stat.S_ISREG(now.st_mode) or (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+                          return "changed-during-check"
+                      head = file.read(20)
+                  if len(head) < 20 or head[:4] != b"\x7fELF" or head[4:6] != b"\x02\x01":
+                      return "not-elf64-le"
+                  return {183: "aarch64", 62: "x86_64"}.get(int.from_bytes(head[18:20], "little"), "other-machine")
+              except FileNotFoundError:
+                  return "missing"
+              except (OSError, RuntimeError):
+                  return "unreadable"
+
+          for rel, allowed in expected.items():
+              print(f"stage=host-tool path={rel} status={status(src / rel, allowed, True)}", flush=True)
+          for rel in ("/usr/bin/node", "/usr/bin/gperf", "/usr/bin/ninja"):
+              print(f"stage=host-tool path={rel} status={status(Path(rel), None, False)}", flush=True)
+          for rel, kind in (("build/util/LASTCHANGE.committime", "file"),
+                            ("build/linux/debian_bullseye_arm64-sysroot/usr/lib", "directory"),
+                            ("build/linux/debian_bullseye_amd64-sysroot/usr/lib", "directory")):
+              path = src / rel
+              try:
+                  actual = path.resolve(strict=True)
+                  st = actual.stat(follow_symlinks=False)
+                  check = stat.S_ISDIR if kind == "directory" else stat.S_ISREG
+                  found = "present-unverified" if actual == path and st.st_dev == src.stat().st_dev and check(st.st_mode) else "unexpected-type-link-or-mount"
+              except FileNotFoundError:
+                  found = "missing"
+              except (OSError, RuntimeError):
+                  found = "unreadable"
+              print(f"stage=host-sentinel path={rel} status={found}", flush=True)
+          HOST_TOOLS
+            test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+            test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+            printf '%s boot=%s stage=host-tools-inventory-complete\n' "$(date -u +%FT%TZ)" "$boot"
+            exit 0
+          fi
           case "$MANIFEST_SCOPE" in
             root) CHILD_REL=; CHILD_PIN=; CHILD_DEPS= ;;
             angle) CHILD_REL=src/third_party/angle; CHILD_PIN=a7c669049dfa4981aa817c3132148d7e765645e2; CHILD_DEPS=ba604f6dcb9287041e3daaf689d7a24879062f41 ;;
