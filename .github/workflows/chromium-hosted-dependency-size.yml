@@ -18,42 +18,30 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - dependency: dawn
-            remote: https://dawn.googlesource.com/dawn.git
-            pin: 0538bada48babf48af3401c0a34706536fd46a3d
-          - dependency: devtools-frontend
-            remote: https://chromium.googlesource.com/devtools/devtools-frontend
-            pin: 40da9a2f224cd64c35cc55d804891e70885339ba
-          - dependency: libphonenumber
-            remote: https://chromium.googlesource.com/external/libphonenumber.git
-            pin: 981600cc587fb87483ad294a61daa187afc64b2c
-          - dependency: oak
-            remote: https://chromium.googlesource.com/external/github.com/project-oak/oak.git
-            pin: 5e3b64f6ac085e32e9c06b4ca2085a0f5dfa9896
-          - dependency: glslang
-            remote: https://chromium.googlesource.com/external/github.com/KhronosGroup/glslang
-            pin: 44ef7454512e80d5927d7e6695d490cb69aae2b6
-          - dependency: crossbench-web-tests
-            remote: https://chromium.googlesource.com/chromium/web-tests.git
-            pin: 41aa922b8818757d52e50e37e7f27fbfd116c566
-          - dependency: llvm-libc
-            remote: https://chromium.googlesource.com/external/github.com/llvm/llvm-project/libc.git
-            pin: 885e2a900ba002ef0ba7b4757da90b0f3aa309e8
-          - dependency: xnnpack
-            remote: https://chromium.googlesource.com/external/github.com/google/XNNPACK.git
-            pin: 82be86388c131862c3673c177d9dbcd5d3e3844d
-          - dependency: litert
-            remote: https://chromium.googlesource.com/external/github.com/google-ai-edge/LiteRT.git
-            pin: 38461529489d6cfb20b152694f05c41d9a566d3e
-          - dependency: spirv-tools
-            remote: https://chromium.googlesource.com/external/github.com/KhronosGroup/SPIRV-Tools
-            pin: b570f00a782a7bf4006964e8284dd8c10c4c549b
-          - dependency: nearby
-            remote: https://chromium.googlesource.com/external/github.com/google/nearby-connections.git
-            pin: 0bad8b0c9877f92eeeb550654f1ea51a71a085e4
-          - dependency: vulkan-validation
-            remote: https://chromium.googlesource.com/external/github.com/KhronosGroup/Vulkan-ValidationLayers
-            pin: ec186873b9c2948b7a00434d6e51940da954438e
+          - dependency: compiler-rt
+            remote: https://chromium.googlesource.com/external/github.com/llvm/llvm-project/compiler-rt.git
+            pin: b4a6f558b5de38b73a51119d162178fe5ad98180
+          - dependency: eigen3
+            remote: https://chromium.googlesource.com/external/gitlab.com/libeigen/eigen.git
+            pin: 7f34b4ed8f5c8befdb2556b9803d6cfa86fee5c5
+          - dependency: ffmpeg
+            remote: https://chromium.googlesource.com/chromium/third_party/ffmpeg.git
+            pin: 69fcec9338cdd9f1c48ee80851c2edbb337328b7
+          - dependency: perfetto
+            remote: https://chromium.googlesource.com/external/github.com/google/perfetto.git
+            pin: b6533c5df1422eae58d2d3212510d47483d2631c
+          - dependency: tflite
+            remote: https://chromium.googlesource.com/external/github.com/tensorflow/tensorflow.git
+            pin: 961c96e7a721bed97b432b220c91ee567532dd58
+          - dependency: angle-vk-gl-cts
+            remote: https://chromium.googlesource.com/external/github.com/KhronosGroup/VK-GL-CTS
+            pin: dc51d716a70671743b3d339ca283cc66d0e33ec4
+          - dependency: angle-rapidjson
+            remote: https://chromium.googlesource.com/external/github.com/Tencent/rapidjson
+            pin: 297637bc0a0f00dc504dbc1a47ebdaa577f8ae19
+          - dependency: openscreen
+            remote: https://chromium.googlesource.com/openscreen
+            pin: f054d85ef869fc3bb267a11abe36f038b6cd8e5c
     steps:
       - name: Measure the exact pinned pack and tree without checkout
         shell: bash
@@ -75,10 +63,21 @@ jobs:
           git -C "$work/objects.git" config fetch.unpackLimit 1
           git -C "$work/objects.git" config pack.threads 1
           cap=134217728
-          if [[ "$DEPENDENCY" = devtools-frontend ]]; then cap=268435456; fi
           printf 'stage=dependency-size-fetch-start name=%s pin=%s max_pack_bytes=%s\n' "$DEPENDENCY" "$pin" "$cap"
           timeout --kill-after=5s 90s python3 -I -B -c 'import os,resource,sys; cap=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_FSIZE,(cap,cap)); os.execvp(sys.argv[2],sys.argv[2:])' "$cap" git -C "$work/objects.git" -c http.followRedirects=false -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=20 fetch --progress --depth=1 --no-tags "$remote" "$pin"
           test "$(git -C "$work/objects.git" rev-parse --verify 'FETCH_HEAD^{commit}')" = "$pin"
+          if [[ "$DEPENDENCY" = openscreen ]]; then
+            g=(git -C "$work/objects.git")
+            entry=$("${g[@]}" ls-tree "$pin" -- DEPS)
+            if [[ "$entry" =~ ^100644[[:space:]]blob[[:space:]]([0-9a-f]{40})[[:space:]]DEPS$ ]]; then
+              deps_blob=${BASH_REMATCH[1]}
+              deps_size=$("${g[@]}" cat-file -s "$deps_blob")
+              test "$deps_size" -gt 0 && test "$deps_size" -le 262144
+              printf 'stage=dependency-deps-blob name=%s pin=%s blob=%s bytes=%s\n' "$DEPENDENCY" "$pin" "$deps_blob" "$deps_size"
+            else
+              printf 'stage=dependency-deps-blob-absent name=%s pin=%s\n' "$DEPENDENCY" "$pin"
+            fi
+          fi
           git -C "$work/objects.git" ls-tree -r -l -z "$pin" > "$work/tree"
           python3 -I -B - "$work" "$pin" "$DEPENDENCY" <<'PY'
           from pathlib import Path
