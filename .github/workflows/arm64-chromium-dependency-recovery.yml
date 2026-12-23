@@ -7,8 +7,10 @@ on:
         description: 'Select a reviewed dependency batch'
         required: true
         type: choice
-        default: inventory-small-f
+        default: inventory-small-i
         options:
+          - inventory-small-i
+          - inventory-small-j
           - inventory-small-f
           - inventory-small-g
           - inventory-small-h
@@ -102,6 +104,8 @@ jobs:
           mount_dev = root.stat().st_dev
           base_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOATIME
           batches = {
+              "inventory-small-i": ["src/third_party/flatbuffers/src","src/third_party/highway/src","src/third_party/libc++abi/src","src/third_party/libphonenumber/src","src/third_party/ml_drift/src","src/third_party/spirv-cross/src","src/third_party/vulkan-loader/src","src/third_party/vulkan-tools/src","src/third_party/federated_compute/src","src/third_party/ink/src","src/third_party/oak/src","src/third_party/glslang/src"],
+              "inventory-small-j": ["src/third_party/crossbench","src/third_party/crossbench-web-tests","src/third_party/sqlite/src","src/third_party/libc++/src","src/third_party/llvm-libc/src","src/third_party/webpagereplay","src/third_party/xnnpack/src","src/third_party/litert/src","src/third_party/spirv-tools/src","src/third_party/nearby/src","src/third_party/vulkan-deps","src/third_party/vulkan-validation-layers/src"],
               "staged-openh264rs": ("src/third_party/openh264rs/src",),
               "staged-angle": ("src/third_party/angle",),
               "staged-icu": ("src/third_party/icu",),
