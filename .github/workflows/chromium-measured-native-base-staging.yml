@@ -1,0 +1,64 @@
+name: Chromium measured native base source staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'One reviewed native base source (not compilation)'
+        required: true
+        type: choice
+        options: [rust-native-source, llvm-native-source, crubit-native-source]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chromium-high-mem
+  cancel-in-progress: false
+
+jobs:
+  stage-native-base-source:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 11
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage next verified native base-file groups only
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PROFILE: ${{ inputs.profile }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          umask 022
+          test "$ACTUAL_RUNNER" = ubuntu
+          root=$(realpath -e -- /mnt/extended/chromium-build)
+          test "$root" = /srv/chromium-ci/chromium-build
+          src="$root/src"
+          case "$PROFILE" in
+            rust-native-source) target="$src/third_party/rust-src";;
+            llvm-native-source) target="$src/third_party/llvm";;
+            crubit-native-source) target="$src/third_party/rust-toolchain-intermediate/crubit";;
+            *) exit 2;;
+          esac
+          test "$(realpath -m -- "$target")" = "$target"
+          test "$(realpath -e -- "$src/third_party")" = "$src/third_party"
+          test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$src/third_party")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+          test "$(git -C "$src" rev-parse --verify HEAD)" = 320e043c27115e490236803d38a3bac84239eff5
+          test "$(git hash-object --no-filters -- "$src/DEPS")" = 28fd564cb21d0747a8b448ce59fb72045f32912d
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          python3 -I -B -c 'import shutil,sys; assert all(shutil.disk_usage(p).free >= 4*1024**3 for p in sys.argv[1:])' /dev/shm "$root"
+          boot=$(cat /proc/sys/kernel/random/boot_id)
+          printf '%s boot=%s stage=native-base-preflight\n' "$(date -u +%FT%TZ)" "$boot"
+          timeout --kill-after=10s 420s nice -n 19 ionice -c3 python3 -I -B scripts/ci/stage_large_dawn.py "$root" "$boot" "$PROFILE"
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          printf '%s boot=%s stage=native-base-postflight\n' "$(date -u +%FT%TZ)" "$boot"
