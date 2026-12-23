@@ -1,0 +1,113 @@
+name: Chromium hosted native auxiliary source sizing
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: chromium-hosted-native-aux-source-sizing
+  cancel-in-progress: false
+
+jobs:
+  size-pinned-dependency:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - dependency: bindgen-native-source
+            remote: https://chromium.googlesource.com/external/github.com/rust-lang/rust-bindgen
+            pin: 73c69d681eec90b84ffba4f993b5fb2f19580781
+          - dependency: crubit-abseil-source
+            remote: https://chromium.googlesource.com/external/github.com/abseil/abseil-cpp
+            pin: 5650e9cf76d3be4318d5fa3af38ee483ddfd5e4a
+    steps:
+      - name: Measure the exact pinned pack and tree without checkout
+        shell: bash
+        env:
+          DEPENDENCY: ${{ matrix.dependency }}
+          SOURCE: ${{ matrix.remote }}
+          PIN: ${{ matrix.pin }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d "${RUNNER_TEMP:?}/dependency-size.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir "$work/home"
+          remote=$SOURCE
+          pin=$PIN
+          export HOME="$work/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+          git init -q --bare --template= "$work/objects.git"
+          git -C "$work/objects.git" config gc.auto 0
+          git -C "$work/objects.git" config fetch.unpackLimit 1
+          git -C "$work/objects.git" config pack.threads 1
+          # Dedicated GitHub-hosted measurement; never route this lane to the lab SD.
+          cap=67108864
+          printf 'stage=dependency-size-fetch-start name=%s pin=%s max_pack_bytes=%s\n' "$DEPENDENCY" "$pin" "$cap"
+          timeout --kill-after=5s 360s python3 -I -B -c 'import os,resource,sys; cap=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_FSIZE,(cap,cap)); os.execvp(sys.argv[2],sys.argv[2:])' "$cap" git -C "$work/objects.git" -c http.followRedirects=false -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=20 fetch --progress --depth=1 --no-tags "$remote" "$pin"
+          test "$(git -C "$work/objects.git" rev-parse --verify 'FETCH_HEAD^{commit}')" = "$pin"
+          line=$(git -C "$work/objects.git" ls-tree "$pin" -- DEPS)
+          if [[ "$line" =~ ^100644[[:space:]]blob[[:space:]]([0-9a-f]{40})[[:space:]]DEPS$ ]]; then
+            deps_blob=${BASH_REMATCH[1]}
+            deps_bytes=$(git -C "$work/objects.git" cat-file -s "$deps_blob")
+            test "$deps_bytes" -gt 0 && test "$deps_bytes" -le 262144
+            printf 'stage=dependency-deps-blob name=%s pin=%s blob=%s bytes=%s\n' "$DEPENDENCY" "$pin" "$deps_blob" "$deps_bytes"
+          elif [[ -z "$line" ]]; then
+            printf 'stage=dependency-deps-absent name=%s pin=%s\n' "$DEPENDENCY" "$pin"
+          else
+            echo 'Unexpected DEPS entry type'; exit 1
+          fi
+          git -C "$work/objects.git" ls-tree -r -l -z "$pin" > "$work/tree"
+          if git -C "$work/objects.git" cat-file -e "$pin:.gitmodules" 2>/dev/null; then
+            git -C "$work/objects.git" ls-tree "$pin" -- .gitmodules
+          fi
+          python3 -I -B - "$work" "$pin" "$DEPENDENCY" <<'PY'
+          from pathlib import Path
+          import sys
+          work, pin, dependency = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+          manifest = work / "tree"
+          if manifest.stat().st_size > 32 * 1024**2:
+              raise SystemExit("Tree metadata exceeds budget")
+          packs = list((work / "objects.git/objects/pack").glob("*.pack"))
+          if len(packs) != 1:
+              raise SystemExit("Expected exactly one fetched pack")
+          import json
+          total = largest = count = gitlinks = 0
+          oversize = []
+          nested = []
+          for record in manifest.read_bytes().split(b"\0"):
+              if not record:
+                  continue
+              header, tab, name = record.partition(b"\t")
+              if not tab or not name:
+                  raise SystemExit("Invalid tree record")
+              mode, kind, oid, size = header.split()
+              if mode == b"160000" and kind == b"commit":
+                  gitlinks += 1
+                  nested.append((name.decode('utf-8', errors='strict'), oid.decode('ascii')))
+                  continue
+              if kind != b"blob" or not size.isdigit():
+                  raise SystemExit("Unexpected tree record type")
+              n = int(size)
+              total += n
+              largest = max(largest, n)
+              if n > 64*1024**2:
+                  oversize.append((name.decode('utf-8', errors='strict'), oid.decode('ascii'), mode.decode('ascii'), n))
+              count += 1
+          if len(nested) > 256:
+              raise SystemExit('Nested gitlink inventory exceeds log limit')
+          for path, oid in nested:
+              print('stage=raw-submodule ' + json.dumps(dict(name=dependency, path=path, oid=oid), sort_keys=True))
+          if len(oversize) > 128:
+              raise SystemExit('Oversized file inventory exceeds log limit')
+          for path, oid, mode, size in oversize:
+              print('stage=oversized-blob ' + json.dumps(dict(name=dependency, path=path, oid=oid, mode=mode, bytes=size), sort_keys=True))
+          if not count:
+              raise SystemExit("Empty dependency tree")
+          print(f"stage=dependency-size-verified name={dependency} pin={pin} pack_bytes={packs[0].stat().st_size} "
+                f"tree_blob_bytes={total} blob_count={count} largest_blob_bytes={largest} gitlinks={gitlinks}")
+          PY
