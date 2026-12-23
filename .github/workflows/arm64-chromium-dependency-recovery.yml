@@ -23,6 +23,10 @@ on:
           - ots-medium
           - staged-ots
           - staged-expat
+          - staged-openh264rs
+          - staged-angle
+          - staged-icu
+          - staged-v8
           - staged-harfbuzz
           - staged-liblouis
           - staged-vulkan-headers
@@ -98,6 +102,10 @@ jobs:
           mount_dev = root.stat().st_dev
           base_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOATIME
           batches = {
+              "staged-openh264rs": ("src/third_party/openh264rs/src",),
+              "staged-angle": ("src/third_party/angle",),
+              "staged-icu": ("src/third_party/icu",),
+              "staged-v8": ("src/v8",),
               "inventory-small-f": ["src/third_party/cld_3/src","src/third_party/disarm/src","src/third_party/fadec/src","src/third_party/fuzztest/src","src/third_party/sframe/src","src/third_party/ukey2/src","src/third_party/quic_trace/src","src/third_party/libFuzzer/src","src/third_party/libaddressinput/src","src/third_party/mac_alias/src","src/third_party/material_color_utilities/src","src/third_party/openh264rs/src"],
               "inventory-small-g": ["src/third_party/nasm","src/third_party/openh264/src","src/third_party/openscreen/src","src/third_party/openxr/src","src/third_party/protobuf-javascript/src","src/third_party/securemessage/src","src/third_party/libipp/libipp","src/third_party/libsrtp","src/third_party/libunwind/src","src/third_party/libgav1/src","src/third_party/libvpx/source/libvpx","src/third_party/zstd/src"],
               "inventory-small-h": ["src/third_party/cros_system_api","src/third_party/cros-components/src","src/agents/shared","src/chrome/test/data/perf/canvas_bench","src/chrome/test/data/perf/frame_rate/content","src/chrome/test/data/xr/webvr_info","src/third_party/anonymous_tokens/src","src/third_party/breakpad/breakpad","src/third_party/crabbyavif/src","src/third_party/domato/src","src/third_party/nlohmann_json/src","src/third_party/search_engines_data/resources"],
@@ -122,8 +130,12 @@ jobs:
           if batch_name not in batches:
               raise SystemExit("Unknown review batch")
           candidates = batches[batch_name]
-          # Hosted runs 51224227723 and 51226005609 verified the exact pinned full trees.
+          # Hosted runs 51224227723, 51226005609 and 51227302026 verified the exact pinned full trees.
           profiles = {
+              "staged-openh264rs": (12, 15220992, 252, 863560, 28, "https://chromium.googlesource.com/chromium/third_party/openh264rs.git", "2449f95940a399df7dc6369b71341b7588dfda8c"),
+              "staged-angle": (20, 104074431, 4080, 21102898, 121, "https://chromium.googlesource.com/angle/angle.git", "a7c669049dfa4981aa817c3132148d7e765645e2"),
+              "staged-icu": (56, 227869448, 7125, 11124032, 280, "https://chromium.googlesource.com/chromium/deps/icu.git", "d3c612f4414600bd06a68db89944df130b5bc248"),
+              "staged-v8": (40, 165254000, 21067, 6323036, 204, "https://chromium.googlesource.com/v8/v8.git", "ac27cdef9f6b34eb0df0842974001cc4fcca4dbc"),
               "staged-harfbuzz": (34, 105621983, 4054, 4133100, 134, "https://chromium.googlesource.com/external/github.com/harfbuzz/harfbuzz.git", "316e8022228475d7cf35c2b08f6acd5ebf93da57"),
               "staged-liblouis": (14, 81498177, 1000, 11975333, 94, "https://chromium.googlesource.com/external/liblouis-github.git", "9700847afb92cb35969bdfcbbfbbb74b9c7b3376"),
               "staged-vulkan-headers": (5, 42654826, 89, 15659945, 48, "https://chromium.googlesource.com/external/github.com/KhronosGroup/Vulkan-Headers", "88487f687f3100ebe1d3559a8a34d971ee85b977"),
@@ -348,6 +360,7 @@ jobs:
                       payload_bytes = 0
                       file_count = 0
                       largest = 0
+                      nested = 0
                       for rec in manifest.split("\x00"):
                           if not rec:
                               continue
@@ -356,16 +369,18 @@ jobs:
                               raise ValueError("unexpected staged tree manifest")
                           mode, kind, oid, size = header.split()
                           if kind == "commit" and mode == "160000":
+                              nested += 1
                               continue
                           if kind != "blob" or not size.isdecimal():
                               raise ValueError("unexpected staged tree entry")
                           payload_bytes += int(size)
                           largest = max(largest, int(size))
                           file_count += 1
-                          if payload_bytes > (measured[1] if measured else 24 * mib) or file_count > 10000:
+                          if payload_bytes > (measured[1] if measured else 24 * mib) or file_count > (measured[2] if measured else 10000):
                               raise ValueError("staged tree exceeds this recovery batch budget")
-                      print(f"stage=dependency-tree-size path={name} bytes={payload_bytes} files={file_count}", flush=True)
-                      if measured and (payload_bytes, file_count, largest) != measured[1:4]:
+                      print(f"stage=dependency-tree-size path={name} bytes={payload_bytes} files={file_count} nested_gitlinks={nested}", flush=True)
+                      expected_nested = 77 if batch_name == "staged-angle" else 0
+                      if measured and ((payload_bytes, file_count, largest) != measured[1:4] or nested != expected_nested):
                           raise ValueError("Fetched tree differs from hosted size receipt")
                       git("checkout", "-q", "--detach", pin, timeout=20 if measured else 5)
                       if git("rev-parse", "--verify", "HEAD") != pin or git("status", "--porcelain", "--untracked-files=no"):
