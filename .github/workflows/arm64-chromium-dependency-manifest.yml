@@ -4,13 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       scope:
-        description: 'Read root manifest or also parse the installed ANGLE child'
+        description: 'Read the root or one reviewed installed recursive child'
         required: true
         type: choice
         default: root
         options:
           - root
           - angle
+          - openscreen
 
 permissions:
   contents: read
@@ -56,15 +57,23 @@ jobs:
             test -f "$path" && test ! -L "$path"
             test "$(git hash-object --no-filters -- "$path")" = "${pair#*:}"
           done
-          if [ "$MANIFEST_SCOPE" = angle ]; then
-            child="$root/src/third_party/angle"
+          case "$MANIFEST_SCOPE" in
+            root) CHILD_REL=; CHILD_PIN=; CHILD_DEPS= ;;
+            angle) CHILD_REL=src/third_party/angle; CHILD_PIN=a7c669049dfa4981aa817c3132148d7e765645e2; CHILD_DEPS=ba604f6dcb9287041e3daaf689d7a24879062f41 ;;
+            openscreen) CHILD_REL=src/third_party/openscreen/src; CHILD_PIN=f054d85ef869fc3bb267a11abe36f038b6cd8e5c; CHILD_DEPS=31b2b67e2ffab0c22bdf25f860b163c97a914200 ;;
+            *) exit 1 ;;
+          esac
+          export CHILD_REL CHILD_PIN
+          if [ -n "$CHILD_REL" ]; then
+            child="$root/$CHILD_REL"
             test "$(realpath -e -- "$child")" = "$child" && test -d "$child/.git" && test ! -L "$child/.git"
             test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$child")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
             test -f "$child/DEPS" && test ! -L "$child/DEPS"
-            test "$(git -C "$child" rev-parse --verify HEAD)" = a7c669049dfa4981aa817c3132148d7e765645e2
-            test "$(git hash-object --no-filters -- "$child/DEPS")" = ba604f6dcb9287041e3daaf689d7a24879062f41
-          elif [ "$MANIFEST_SCOPE" != root ]; then
-            exit 1
+            test "$(git -C "$root/src" ls-tree HEAD -- "${CHILD_REL#src/}")" = "$(printf '160000 commit %s\t%s' "$CHILD_PIN" "${CHILD_REL#src/}")"
+            test "$(git -C "$child" rev-parse --verify HEAD)" = "$CHILD_PIN"
+            test "$(git -C "$child" rev-parse --verify 'HEAD:DEPS')" = "$CHILD_DEPS"
+            test "$(stat -c %s -- "$child/DEPS")" -le 262144
+            test "$(git hash-object --no-filters -- "$child/DEPS")" = "$CHILD_DEPS"
           fi
           export DEPOT_TOOLS_METRICS=0 DEPOT_TOOLS_COLLECT_METRICS=0
           timeout --kill-after=3s 20s nice -n 19 ionice -c3 python3 -I -B - "$root" <<'PY'
@@ -114,7 +123,9 @@ jobs:
                   raise RuntimeError("Unexpected solution dependency mode")
               counts = Counter()
               seen = set()
-              angle = None
+              child_path = os.environ["CHILD_REL"]
+              child_scope = os.environ["MANIFEST_SCOPE"]
+              scoped_dep = None
               active_git = {}
               recursive = solution.recursedeps
               if len(recursive) > 128:
@@ -140,8 +151,10 @@ jobs:
                           continue
                       seen.add(path)
                       active_git[path] = pin
-                      if path == "src/third_party/angle":
-                          angle = dep
+                      if path == child_path:
+                          if pin != os.environ["CHILD_PIN"]:
+                              raise RuntimeError("Root DEPS disagrees with reviewed child pin")
+                          scoped_dep = dep
                       print(f"stage=manifest-git path={path} pin={pin} source={url}", flush=True)
                       counts["git"] += 1
                   else:
@@ -151,15 +164,15 @@ jobs:
               print(f"stage=manifest-complete direct_git={counts['git']} review={counts['git_review']} "
                     "cipd_objects=not_evaluated gcs_objects=not_evaluated "
                     f"other_objects={counts['other']} recursive={len(recursive)}", flush=True)
-              if os.environ["MANIFEST_SCOPE"] == "angle":
-                  if (angle is None or not angle.should_recurse or angle.deps_file != "DEPS"
-                          or "src/third_party/angle" not in recursive):
-                      raise RuntimeError("Expected scoped ANGLE recursive DEPS input")
-                  angle.ParseDepsFile(read_submodule_state=False)
-                  if not angle.deps_parsed or angle.git_dependencies_state != "SYNC":
-                      raise RuntimeError("Unexpected ANGLE dependency mode")
+              if child_path:
+                  if (scoped_dep is None or not scoped_dep.should_recurse or scoped_dep.deps_file != "DEPS"
+                          or child_path not in recursive):
+                      raise RuntimeError("Expected scoped recursive DEPS input")
+                  scoped_dep.ParseDepsFile(read_submodule_state=False)
+                  if not scoped_dep.deps_parsed or scoped_dep.git_dependencies_state != "SYNC":
+                      raise RuntimeError("Unexpected child dependency mode")
                   child_counts = Counter()
-                  for child in angle.dependencies:
+                  for child in scoped_dep.dependencies:
                       if not child.should_process or not isinstance(child, gclient.GitDependency):
                           continue
                       path = child.name
@@ -174,8 +187,8 @@ jobs:
                                      "parent_different_pin" if path in active_git else
                                      "child_only")
                       child_counts[disposition] += 1
-                      print(f"stage=angle-child-git path={path} pin={pin} source={url} disposition={disposition}", flush=True)
-                  print("stage=angle-child-manifest " + " ".join(
+                      print(f"stage={child_scope}-child-git path={path} pin={pin} source={url} disposition={disposition}", flush=True)
+                  print(f"stage={child_scope}-child-manifest " + " ".join(
                         f"{key}={child_counts[key]}" for key in ("parent_same_pin", "parent_different_pin", "child_only", "review")), flush=True)
               return 0
 
