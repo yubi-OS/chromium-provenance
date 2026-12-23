@@ -25,6 +25,15 @@ on:
           - ots-medium
           - staged-ots
           - staged-expat
+          - staged-quiche
+          - staged-pdfium
+          - staged-libaom
+          - staged-wuffs
+          - staged-sqlite
+          - staged-libcxx
+          - staged-skia
+          - staged-webrtc
+          - staged-boringssl
           - staged-openscreen
           - staged-crabbyavif
           - staged-breakpad
@@ -111,6 +120,15 @@ jobs:
           mount_dev = root.stat().st_dev
           base_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOATIME
           batches = {
+              "staged-quiche": ("src/net/third_party/quiche/src",),
+              "staged-pdfium": ("src/third_party/pdfium",),
+              "staged-libaom": ("src/third_party/libaom/source/libaom",),
+              "staged-wuffs": ("src/third_party/wuffs/src",),
+              "staged-sqlite": ("src/third_party/sqlite/src",),
+              "staged-libcxx": ("src/third_party/libc++/src",),
+              "staged-skia": ("src/third_party/skia",),
+              "staged-webrtc": ("src/third_party/webrtc",),
+              "staged-boringssl": ("src/third_party/boringssl/src",),
               "staged-openscreen": ("src/third_party/openscreen/src",),
               "staged-crabbyavif": ("src/third_party/crabbyavif/src",),
               "staged-breakpad": ("src/third_party/breakpad/breakpad",),
@@ -148,8 +166,17 @@ jobs:
           if batch_name not in batches:
               raise SystemExit("Unknown review batch")
           candidates = batches[batch_name]
-          # Hosted runs 51224227723, 51226005609 51227302026 and 51227738026 verified the exact pinned full trees.
+          # Hosted runs 51224227723, 51226005609 51227302026, 51227738026 and 51229177159 verified the exact pinned full trees.
           profiles = {
+              "staged-quiche": (5, 21240852, 1818, 902167, 27, "https://quiche.googlesource.com/quiche.git", "ac027f3065b8dcdf268386040785a5dc759f79a9"),
+              "staged-pdfium": (12, 39293660, 5251, 3437260, 52, "https://pdfium.googlesource.com/pdfium.git", "0e1e2a6f7b72d979f6771d922c61c3c52323632a"),
+              "staged-libaom": (9, 39071195, 1520, 1169179, 48, "https://aomedia.googlesource.com/aom.git", "2187a67588dff3fff499bed8068de15229b5327e"),
+              "staged-wuffs": (2, 5986000, 14, 3694730, 8, "https://skia.googlesource.com/external/github.com/google/wuffs-mirror-release-c.git", "3bbda65fd6e7266f6cd80bc48f0c7ebce4e8f24b"),
+              "staged-sqlite": (19, 136559070, 2300, 17021952, 151, "https://chromium.googlesource.com/chromium/deps/sqlite.git", "c1172ac3c91edb02a86ea9ce479ef5b5fe5c6f34"),
+              "staged-libcxx": (14, 62484916, 12537, 1115959, 76, "https://chromium.googlesource.com/external/github.com/llvm/llvm-project/libcxx.git", "def01bd012f56d2fd8f5e2dc75dc28a846ab9cdb"),
+              "staged-skia": (80, 191901863, 12519, 16112838, 266, "https://skia.googlesource.com/skia.git", "9512aca3e71f1f5b9d8148e3936b43e7213d3c91"),
+              "staged-webrtc": (40, 106135711, 7673, 12878086, 142, "https://webrtc.googlesource.com/src.git", "e4a7ca72d35873b589b3b5cb85bb016c60b2534d"),
+              "staged-boringssl": (70, 243299301, 8704, 5892257, 307, "https://boringssl.googlesource.com/boringssl.git", "7968531b8f882e3ab4c38fac8d8674231f40442e"),
               "staged-openscreen": (17, 38979554, 3000, 9609474, 56, "https://chromium.googlesource.com/openscreen", "f054d85ef869fc3bb267a11abe36f038b6cd8e5c"),
               "staged-crabbyavif": (26, 34086625, 390, 4631799, 59, "https://chromium.googlesource.com/external/github.com/webmproject/CrabbyAvif.git", "c6cd4481e0da25645fdaa5cfa8c76ebfbd7c3b66"),
               "staged-breakpad": (7, 30028232, 927, 2263852, 38, "https://chromium.googlesource.com/breakpad/breakpad.git", "94c818ea27482d8a8d32b0c8de50cbca0270db9a"),
@@ -462,7 +489,7 @@ jobs:
                   remote, pin = plan[name]
                   if measured and (remote, pin) != measured[5:]:
                       raise ValueError("Pinned remote or revision differs from hosted size receipt")
-                  if not remote.startswith(prefix) or not re.fullmatch(r"[a-zA-Z0-9_./+-]+", remote[len(prefix):]):
+                  if not measured and (not remote.startswith(prefix) or not re.fullmatch(r"[a-zA-Z0-9_./+-]+", remote[len(prefix):])):
                       raise ValueError("remote is not an approved Chromium mirror")
                   path = name.removeprefix("src/")
                   raw = subprocess.run(["git", "-C", str(repo), "ls-tree", "-z", "HEAD", "--", path],
