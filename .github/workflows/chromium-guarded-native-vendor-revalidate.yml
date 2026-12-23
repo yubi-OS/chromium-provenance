@@ -1,0 +1,174 @@
+name: Chromium guarded native vendor reboot revalidation
+on:
+  workflow_dispatch:
+    inputs:
+      prior_boot:
+        description: Last complete vendor boot receipt (exact)
+        required: true
+        type: choice
+        options: ['aa49846e-ce6b-4bc0-8682-c7ffd3304e5f']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: chromium-high-mem
+  cancel-in-progress: false
+jobs:
+  stage:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 45
+    strategy:
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        profile: ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', 'git']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify source, device and completed LLVM before selecting one exact artifact
+        id: preflight
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PROFILE: ${{ matrix.profile }}
+          PRIOR_BOOT: ${{ inputs.prior_boot }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$ACTUAL_RUNNER" = ubuntu
+          test "$(uname -m)" = aarch64
+          root=$(realpath -e -- /mnt/extended/chromium-build)
+          test "$root" = /srv/chromium-ci/chromium-build
+          src="$root/src"
+          inter="$src/third_party/rust-toolchain-intermediate"
+          medium='/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          for p in "$src" "$inter" "$src/third_party/rust-src" "$inter/llvm-host-install"; do
+            test "$(realpath -e -- "$p")" = "$p"
+            test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$p")" = "$medium"
+          done
+          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          test "$(git -C "$src" rev-parse HEAD)" = 320e043c27115e490236803d38a3bac84239eff5
+          test "$(git hash-object --no-filters -- "$src/DEPS")" = 28fd564cb21d0747a8b448ce59fb72045f32912d
+          test "$(git -C "$src/third_party/rust-src" rev-parse HEAD)" = 41b321963cf979d564d4bb447d9a09347664659f
+          python3 -I -B scripts/ci/verify_native_llvm_receipt.py "$inter/llvm-host-install"
+          test -x "$inter/llvm-host-install/bin/llvm-config"
+          file -L "$inter/llvm-host-install/bin/llvm-config" | grep -F 'ARM aarch64'
+          "$inter/llvm-host-install/bin/llvm-config" --version | grep -E '^24\.'
+          python3 -I -B - "$inter" "$PROFILE" "$GITHUB_OUTPUT" "$PRIOR_BOOT" <<'PY'
+          import hashlib,json,os,re,shutil,sys
+          from pathlib import Path
+          inter=Path(sys.argv[1]);profile=sys.argv[2]
+          p=inter/'llvm-host-install';owner=p/'.antimony-a2-owner.json'
+          if owner.is_symlink() or not owner.is_file() or json.loads(owner.read_text())!={'plan':'1690ea08b4f8072e03ebe18ff85055ea7979c9189a879fcf8a94e621af6aaf5c','dest':str(p)}:
+              raise SystemExit('Missing exact native LLVM install receipt')
+          if shutil.disk_usage('/dev/shm').free<4*1024**3 or shutil.disk_usage(inter).free<80*1024**3:raise SystemExit('Insufficient reserved space')
+          raw=Path('scripts/ci/native-vendor-artifacts.json').read_bytes()
+          if hashlib.sha256(raw).hexdigest()!='b8c2e53af37da2e0320fa709b00381dee62f9f91df201f9f8026c64b366f255f':raise SystemExit('Unexpected artifact manifest')
+          data=json.loads(raw)
+          if profile=='git':
+              entry=data['git'];run=entry['run_id']
+          elif re.fullmatch(r'\d{1,2}',profile) and 0<=int(profile)<26 and str(int(profile))==profile:
+              entry=data['registry'][int(profile)];run=data['registry_run']
+              if entry['batch']!=int(profile):raise SystemExit('Wrong profile')
+          else:raise SystemExit('Invalid batch profile')
+          if not isinstance(entry['artifact_id'],int) or run not in (51412736681,51411944433):raise SystemExit('Unexpected artifact identity')
+          prior=sys.argv[4]
+          if prior!='aa49846e-ce6b-4bc0-8682-c7ffd3304e5f':raise SystemExit('Unexpected prior boot')
+          current=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+          if current==prior:raise SystemExit('Revalidation is only for a different boot')
+          control=inter/'.native-vendor-control'/('batch-'+profile)
+          payload=control/'payload'
+          if control.resolve()!=control or payload.resolve()!=payload or not payload.is_dir() or any(payload.iterdir()):
+              raise SystemExit('Previously completed payload not empty; preserve and diagnose')
+          def read_receipt(path):
+              import stat
+              st=path.lstat()
+              if not stat.S_ISREG(st.st_mode) or path.resolve()!=path or st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_size>65536:
+                  raise SystemExit('Unexpected prior receipt')
+              return json.loads(path.read_text())
+          previous=read_receipt(control/('complete-'+prior+'.json'))
+          n=previous.get('groups')
+          expect=dict(profile=profile,tar=entry['tar_sha256'],packages=entry['packages'],files=entry['files'],bytes=entry['bytes'],boot=prior,groups=n)
+          if previous!=expect or not isinstance(n,int) or not 1<=n<=12:
+              raise SystemExit('Prior completion does not match sealed manifest')
+          files=total=0
+          for i in range(n):
+              g=read_receipt(control/(f'group-{i:03d}-'+prior+'.json'))
+              if (g.get('profile'),g.get('tar'),g.get('index'),g.get('boot'))!=(profile,entry['tar_sha256'],i,prior) or not re.fullmatch('[a-f0-9]{64}',g.get('group_sha256','')):
+                  raise SystemExit('Prior group receipt differs')
+              files+=g['files'];total+=g['bytes']
+          if (files,total)!=(entry['files'],entry['bytes']):
+              raise SystemExit('Prior group totals differ')
+          print('stage=prior-vendor-receipts-verified profile='+profile+' prior_boot='+prior+' current_boot='+current)
+          with open(sys.argv[3],'a') as f:
+              print('artifact_id='+str(entry['artifact_id']),file=f)
+              print('run_id='+str(run),file=f)
+          PY
+          raw=$(mktemp -d /dev/shm/chromium-vendor-raw.XXXXXXXX)
+          boot=$(cat /proc/sys/kernel/random/boot_id)
+          printf 'raw=%s\nroot=%s\nboot=%s\n' "$raw" "$root" "$boot" >> "$GITHUB_OUTPUT"
+          printf '%s boot=%s stage=native-vendor-preflight profile=%s\n' "$(date -u +%FT%TZ)" "$boot" "$PROFILE"
+      - name: Download only selected immutable artifact ZIP to tmpfs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ steps.preflight.outputs.artifact_id }}
+          github-token: ${{ github.token }}
+          repository: yubi-OS/chromium-provenance
+          run-id: ${{ steps.preflight.outputs.run_id }}
+          path: ${{ steps.preflight.outputs.raw }}
+          merge-multiple: true
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Verify each bounded group serially and finalize one exact profile
+        shell: bash
+        env:
+          PROFILE: ${{ matrix.profile }}
+          RAW: ${{ steps.preflight.outputs.raw }}
+          ROOT: ${{ steps.preflight.outputs.root }}
+          BOOT: ${{ steps.preflight.outputs.boot }}
+        run: |
+          set -euo pipefail
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$BOOT"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          complete=0
+          for attempt in $(seq 1 12); do
+            test "$(cat /proc/sys/kernel/random/boot_id)" = "$BOOT"
+            test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+            output=''
+            if ! output=$(timeout --kill-after=15s 420s nice -n 19 ionice -c3 python3 -I -B scripts/ci/stage_native_vendor_batch.py scripts/ci/native-lock-manifest.json scripts/ci/native-vendor-artifacts.json "$RAW" "$ROOT" "$PROFILE" "$BOOT"); then
+              printf '%s\n' "$output"
+              exit 1
+            fi
+            printf '%s\n' "$output"
+            test "$(cat /proc/sys/kernel/random/boot_id)" = "$BOOT"
+            test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+            if grep -F 'stage=native-vendor-batch-complete ' <<< "$output" | grep -Fq "\"profile\": \"$PROFILE\""; then
+              complete=1
+              break
+            fi
+            grep -Fq "stage=native-vendor-group-verified profile=$PROFILE " <<< "$output"
+            grep -Eq "stage=native-vendor-group-verified .*written_bytes=0 " <<< "$output"
+            sleep 5
+          done
+          test "$complete" = 1
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$BOOT"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          printf '%s boot=%s stage=native-vendor-postflight profile=%s\n' "$(date -u +%FT%TZ)" "$BOOT" "$PROFILE"
+      - name: Remove only this job's unique temporary RAM download
+        if: always()
+        shell: bash
+        env:
+          RAW: ${{ steps.preflight.outputs.raw }}
+        run: |
+          set -euo pipefail
+          if test -n "$RAW" && test -d "$RAW"; then
+            case "$RAW" in /dev/shm/chromium-vendor-raw.????????) ;; *) exit 1;; esac
+            test "$(realpath -e -- "$RAW")" = "$RAW"
+            test "$(findmnt -n -o FSTYPE -T "$RAW")" = tmpfs
+            test "$(stat -c %u "$RAW")" = "$(id -u)"
+            rm -rf -- "$RAW"
+          fi
+
