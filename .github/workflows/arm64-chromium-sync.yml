@@ -16,6 +16,10 @@ on:
         description: 'Fetch one small pinned dependency into tmpfs only'
         type: boolean
         default: false
+      parse_root_deps:
+        description: 'Parse pinned root DEPS without Git subprocesses or any working-tree/index scan'
+        type: boolean
+        default: false
       eval_deps:
         description: 'Evaluate pinned DEPS with system Python only; no CIPD or checkout'
         type: boolean
@@ -110,7 +114,7 @@ jobs:
           printf '%s stage=git-fetch-complete pinned=%s boot=%s\n' "$(date -u +%FT%TZ)" "$actual" "$(cat /proc/sys/kernel/random/boot_id)"
 
   startup-diagnostics:
-    if: github.ref == 'refs/heads/main' && (inputs.diagnostics_only || inputs.eval_deps) && !inputs.git_probe && !inputs.git_probe_sd
+    if: github.ref == 'refs/heads/main' && (inputs.diagnostics_only || inputs.eval_deps || inputs.parse_root_deps) && !inputs.git_probe && !inputs.git_probe_sd
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 3
     steps:
@@ -212,8 +216,94 @@ jobs:
           PY
           printf '%s stage=system-python-deps-complete\n' "$(date -u +%FT%TZ)"
 
+      - name: Isolate root DEPS parsing from Git index and working-tree reads
+        if: inputs.parse_root_deps
+        shell: bash
+        env:
+          DEPOT_TOOLS_METRICS: '0'
+          DEPOT_TOOLS_COLLECT_METRICS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_OPTIONAL_LOCKS: '0'
+        run: |
+          set -euo pipefail
+          root=$(realpath -e -- "$BUILD_ROOT")
+          test "$root" = /srv/chromium-ci/chromium-build
+          test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$root")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          test -d "$root/src" && test ! -L "$root/src"
+          test -d "$root/depot_tools" && test ! -L "$root/depot_tools"
+          test -f "$root/.gclient" && test ! -L "$root/.gclient"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+          for pair in gclient.py:dac8d4bed3fd8ba11ac8a54de18600d41e221a13 gclient_eval.py:52ab4cf9610c9739c2f25a257dea3677c0213d83; do
+            path="$root/depot_tools/${pair%%:*}"
+            test -f "$path" && test ! -L "$path"
+            test "$(git hash-object --no-filters -- "$path")" = "${pair#*:}"
+          done
+          test "$(git hash-object --no-filters -- "$root/src/DEPS")" = 28fd564cb21d0747a8b448ce59fb72045f32912d
+          boot=$(cat /proc/sys/kernel/random/boot_id)
+          printf '%s boot=%s stage=parse-root-preflight-complete\n' "$(date -u +%FT%TZ)" "$boot"
+          timeout --kill-after=3s 20s nice -n 19 ionice -c3 python3 -I -B - "$root" <<'PY'
+          import os
+          import pathlib
+          import sys
+          import tempfile
+
+          root = pathlib.Path(sys.argv[1])
+          tempfile.tempdir = "/dev/shm"
+          os.chdir(root)
+          sys.path.insert(0, str(root / "depot_tools"))
+
+          # A belt-and-suspenders guard for known, pinned Python modules, not a sandbox.
+          def read_only(event, args):
+              if event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+                  raise PermissionError("Diagnostic blocked a write open")
+              if event.startswith(("socket.", "subprocess.", "os.exec", "os.spawn")):
+                  raise PermissionError("Diagnostic blocked network or a subprocess")
+              if event in {"os.system", "os.remove", "os.rename", "os.mkdir", "os.rmdir", "os.symlink", "os.link", "os.chmod", "os.chown", "os.utime", "os.truncate", "os.posix_spawn", "os.fork", "os.forkpty"}:
+                  raise PermissionError("Diagnostic blocked a mutation or process creation")
+
+          sys.addaudithook(read_only)
+          import gclient
+
+          def no_scm(*args, **kwargs):
+              raise RuntimeError("Diagnostic blocked an SCM call")
+
+          calls = []
+          def parse_root_only(client, command, args):
+              if calls or command != "update" or args:
+                  raise RuntimeError("Unexpected gclient dispatch")
+              (solution,) = client.dependencies
+              if (solution.name != "src" or solution.managed or solution.deps_file != "DEPS"
+                      or solution.url != "https://chromium.googlesource.com/chromium/src.git"):
+                  raise RuntimeError("Unexpected configured solution")
+              calls.append(solution)
+              print("stage=parse-root-deps-start read_submodule_state=false", flush=True)
+              solution.ParseDepsFile(read_submodule_state=False)
+              if not solution.deps_parsed or solution.git_dependencies_state != "SYNC":
+                  raise RuntimeError(f"Unexpected dependency mode: {solution.git_dependencies_state!r}")
+              count = len(solution.dependencies)
+              if count <= 0:
+                  raise RuntimeError("Root parser constructed no dependencies")
+              print(f"stage=parse-root-deps-complete mode=SYNC direct_count={count} no_scm=true", flush=True)
+              return 0
+
+          # Keep the real CMDsync option defaults and config loading. Never execute the queue.
+          gclient.GClient.RunOnDeps = parse_root_only
+          gclient.GitDependency.CreateSCM = no_scm
+          rc = gclient.CMDsync(gclient.OptionParser(), [
+              "--nohooks", "--noprehooks", "--no-history", "--jobs", "1",
+              "--ignore-dep-type", "cipd", "--ignore-dep-type", "gcs",
+          ])
+          if rc != 0 or len(calls) != 1:
+              raise SystemExit("Root parser receipt missing")
+          PY
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          printf '%s boot=%s stage=parse-root-verified\n' "$(date -u +%FT%TZ)" "$boot"
+
   setup-probe:
-    if: github.ref == 'refs/heads/main' && inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.git_probe && !inputs.git_probe_sd
+    if: github.ref == 'refs/heads/main' && inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.parse_root_deps && !inputs.git_probe && !inputs.git_probe_sd
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 5
     steps:
@@ -230,7 +320,7 @@ jobs:
           printf 'Runner %s passed job initialization. No checkout or sync was run.\n' "$ACTUAL_RUNNER"
 
   sync-and-gn:
-    if: github.ref == 'refs/heads/main' && !inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.git_probe && !inputs.git_probe_sd
+    if: github.ref == 'refs/heads/main' && !inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.parse_root_deps && !inputs.git_probe && !inputs.git_probe_sd
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 600
     defaults:
