@@ -7,7 +7,7 @@ on:
         description: 'One measured large dependency'
         required: true
         type: choice
-        options: [hunspell, wasm-corpus, tflite, catapult, litert, jetstream-main, jetstream-v3]
+        options: [hunspell, wasm-corpus, tflite, catapult, litert, jetstream-main, jetstream-v3, swiftshader, angle-vk-gl-cts]
 
 permissions:
   contents: read
@@ -50,6 +50,8 @@ jobs:
             litert) target="$src/third_party/litert/src";;
             jetstream-main) target="$src/third_party/jetstream/main";;
             jetstream-v3) target="$src/third_party/jetstream/v3.0";;
+            swiftshader) target="$src/third_party/swiftshader";;
+            angle-vk-gl-cts) target="$src/third_party/angle/third_party/VK-GL-CTS/src";;
             *) exit 2;;
           esac
           test "$(realpath -e -- "$target")" = "$target"
