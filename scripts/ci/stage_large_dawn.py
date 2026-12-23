@@ -33,6 +33,22 @@ OBJECT = re.compile(b"[0-9a-f]{40}")
 OVERSIZED = ()
 PARENT = None
 NATIVE = False
+# Hosted 51273503730: thirteen exact .gitmodules origins and measured trees.
+RUST_SUBMODULE_PROFILES = {
+    "rust-src-doc-embedded-book": ("0789b0f29e73ecb91213cac10ad0eec1b9333770", "https://github.com/rust-embedded/book.git", (871890, 63, 259494, 0), "src/doc/embedded-book", 4, 9, False),
+    "rust-src-doc-nomicon": ("b0bb569883a3e65ab19d4f1adf1b8dbc1629d0a6", "https://github.com/rust-lang/nomicon.git", (365393, 73, 37893, 0), "src/doc/nomicon", 4, 9, False),
+    "rust-src-tpde": ("9779acf4ada3736e779391da1e4b3369dba08024", "https://github.com/rust-lang/tpde.git", (5110357, 395, 353956, 5), "src/tpde", 4, 9, False),
+    "rust-src-tools-cargo": ("31d3246e0e8d3a80d4a90b54aa48ff180adb408b", "https://github.com/rust-lang/cargo.git", (18123432, 3078, 2449408, 0), "src/tools/cargo", 8, 13, False),
+    "rust-src-doc-edition-guide": ("ab8544aeed7b792984366aa122ac19bd47ad9a2f", "https://github.com/rust-lang/edition-guide.git", (218214, 64, 14238, 0), "src/doc/edition-guide", 4, 9, False),
+    "rust-src-tools-enzyme": ("2922ff278865782e3ce665876873f6d4316abe7d", "https://github.com/rust-lang/enzyme.git", (15473956, 2020, 1420805, 0), "src/tools/enzyme", 6, 11, False),
+    "rust-library-backtrace": ("d902726a1dcdc1e1c66f73d1162181b5423c645b", "https://github.com/rust-lang/backtrace-rs.git", (358116, 102, 22162, 0), "library/backtrace", 4, 9, False),
+    "rust-src-gcc": ("37ea7cd851f04ee6a313c5067c9fde9328f876aa", "https://github.com/rust-lang/gcc.git", (855469934, 163360, 16919895, 0), "src/gcc", 192, 224, True),
+    "rust-src-doc-book": ("1500248d8f230566e4ec9f27fcbb8fe9e2898ab1", "https://github.com/rust-lang/book.git", (10473199, 2653, 1065770, 0), "src/doc/book", 9, 14, False),
+    "rust-src-doc-rust-by-example": ("dcc14f912bf8790792a2df082eddc82ab2539229", "https://github.com/rust-lang/rust-by-example.git", (3021803, 217, 737121, 0), "src/doc/rust-by-example", 4, 9, False),
+    "rust-src-doc-reference": ("2dafab96d919d6ab2884488e970bf95610ff83eb", "https://github.com/rust-lang/reference.git", (1603203, 213, 74833, 0), "src/doc/reference", 4, 9, False),
+    "rust-src-llvm-project": ("f738f3b0ed65c01edcb44a504a77edc12a82c319", "https://github.com/rust-lang/llvm-project.git", (2246847857, 180643, 25784677, 0), "src/llvm-project", 336, 384, True),
+    "rust-src-tools-rustc-perf": ("208d929efe770996eb02cd3d2712623ea48b7646", "https://github.com/rust-lang/rustc-perf.git", (140713543, 15026, 4783119, 0), "src/tools/rustc-perf", 28, 34, True),
+}
 GROUPS_PER_JOB = 2
 TREE_LIMIT = 20 * MIB
 FETCH_TIMEOUT = 95
@@ -40,6 +56,14 @@ FETCH_TIMEOUT = 95
 def set_profile(name):
     global PIN, REMOTE, EXPECTED, RELPATH, SLUG, PACK_LIMIT, META_LIMIT, SPLIT_FINAL, MAX_CHUNK_BYTES, OVERSIZED, PARENT, NATIVE, GROUPS_PER_JOB, TREE_LIMIT, FETCH_TIMEOUT
     if name == "dawn":
+        return
+    if name in RUST_SUBMODULE_PROFILES:
+        PIN, REMOTE, EXPECTED, child, pack_mib, meta_mib, SPLIT_FINAL = RUST_SUBMODULE_PROFILES[name]
+        SLUG, NATIVE, RELPATH = name, True, "third_party/rust-src/" + child
+        PACK_LIMIT, META_LIMIT = pack_mib * MIB, meta_mib * MIB
+        GROUPS_PER_JOB = 3
+        if name in {"rust-src-llvm-project", "rust-src-gcc"}:
+            TREE_LIMIT, FETCH_TIMEOUT = 40 * MIB, 180
         return
     if name in {"rust-native-source", "llvm-native-source", "crubit-native-source"}:
         profile = {
@@ -512,6 +536,28 @@ def main(root, boot):
             if actual.decode("ascii") != digest:
                 raise ValueError("Native version script does not match reviewed pin")
         safe_dir(src / "third_party", dev, False)
+        if SLUG in RUST_SUBMODULE_PROFILES:
+            # The generated Rust base must still be the exact pre-cherry-pick
+            # checkout. Validate both Git's pinned gitlink and .gitmodules;
+            # generated root paths are not Chromium gitlinks.
+            parent = src / "third_party/rust-src"
+            safe_dir(parent, dev, False)
+            base = "96a18bf5ffa2b24f9cf3d1c731a9eb121c1acad9"
+            if git(parent, "rev-parse", "--verify", "HEAD", stdout=subprocess.PIPE, timeout=5).stdout.strip() != base.encode():
+                raise ValueError("Installed Rust base revision differs")
+            manifest = parent / ".gitmodules"
+            if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_dev != dev:
+                raise ValueError("Rust submodule manifest is not a regular same-device file")
+            digest = git(parent, "hash-object", "--no-filters", "--", ".gitmodules", stdout=subprocess.PIPE, timeout=5).stdout.strip()
+            if digest != b"bbd05e8b2de2b1f5cef037adeb9adf3ac7dc536f":
+                raise ValueError("Rust submodule manifest hash differs")
+            child = str(dest.relative_to(parent))
+            link = git(parent, "ls-tree", "-z", base, "--", child, stdout=subprocess.PIPE, timeout=6).stdout
+            if link != f"160000 commit {PIN}\t{child}\0".encode():
+                raise ValueError("Rust parent gitlink differs from exact measured pin")
+            # The base staging helper creates gitlink placeholders. Do not
+            # fabricate a missing child or overwrite an existing repository.
+            safe_dir(dest, dev, False)
         if SLUG == "crubit-native-source":
             safe_dir(dest.parent, dev)
         safe_dir(dest.parent, dev, False)
