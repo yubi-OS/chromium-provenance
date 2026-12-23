@@ -7,8 +7,9 @@ on:
         description: 'Select a reviewed dependency batch'
         required: true
         type: choice
-        default: graphics-small
+        default: inventory-small-a
         options:
+          - inventory-small-a
           - graphics-small
           - core-small
           - ots-diagnostic
@@ -71,11 +72,13 @@ jobs:
           import subprocess
           import sys
           import tempfile
+          import time
 
           root = Path(sys.argv[1])
           mount_dev = root.stat().st_dev
           base_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOATIME
           batches = {
+              "inventory-small-a": ["src/media/cdm/api","src/third_party/cast_core/public/src","src/third_party/ced/src","src/third_party/clang-format/script","src/third_party/content_analysis_sdk/src","src/third_party/crc32c/src","src/third_party/gemmlowp/src","src/third_party/libei/src"],
               "core-small": ("src/third_party/farmhash/src", "src/third_party/readability/src"),
               "ots-diagnostic": ("src/third_party/ots/src",),
               "ots-medium": ("src/third_party/ots/src",),
@@ -316,7 +319,12 @@ jobs:
                      "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
                      "GIT_NO_LAZY_FETCH": "1", "GIT_LITERAL_PATHSPECS": "1"}
           results = {}
+          started = time.monotonic()
           for name in candidates:
+              if time.monotonic() - started >= 65:
+                  results[name] = 'deferred'
+                  print(f"stage=dependency-deferred path={name} reason=batch_time_budget", flush=True)
+                  continue
               try:
                   remote, pin = plan[name]
                   if not remote.startswith(prefix) or not re.fullmatch(r"[a-zA-Z0-9_./+-]+", remote[len(prefix):]):
@@ -332,7 +340,7 @@ jobs:
                   results[name] = "blocked"
                   print(f"stage=dependency-blocked path={name} reason={exc}", flush=True)
           print("stage=small-batch-summary " + " ".join(k+"="+str(list(results.values()).count(k))
-                for k in ("recovered", "already", "blocked")), flush=True)
+                for k in ("recovered", "already", "blocked", "deferred")), flush=True)
           if "blocked" in results.values():
               raise SystemExit("Some dependency paths were preserved and still need review")
           PY
