@@ -12,6 +12,8 @@ Rebased from patches-156/0039 onto 320e043c (Chromium 159.0.8154.112).
   aarch64), so the entry stays and DEPS is identical to the pin.
   arm64-chromium-sync.yml (scripts/ci/cipd_arm64_guard.py) checks every
   host-platform CIPD package and stages gperf from CIPD.
+- tools/clang/scripts/build.py: select the installed native system CMake on
+  Linux/aarch64 rather than downloading an x86-64 host archive.
 - tools/rust/build_rust.py: RustTargetTriple() returns
   aarch64-unknown-linux-gnu on aarch64; host LLVM built with the system
   clang/cmake; on aarch64 no amd64 Debian sysroot (rustc links the system
@@ -40,7 +42,8 @@ Rebased from patches-156/0039 onto 320e043c (Chromium 159.0.8154.112).
  tools/rust/build_rust.py                    | 22 +++++++++++++++++++--
  tools/rust/config.toml.template            | 10 ++++++++++
  tools/rust/host_tools.py                    |  7 ++++++-
- 6 files changed, 50 insertions(+), 5 deletions(-)
+ tools/clang/scripts/build.py                 |  7 +++++++
+ 7 files changed, 57 insertions(+), 5 deletions(-)
 
 diff --git a/third_party/typescript/typescript.py b/third_party/typescript/typescript.py
 index 7c2db71..2d87278 100755
@@ -206,3 +209,22 @@ index c9fd135..94abc78 100644
  [target.x86_64-unknown-linux-gnu]
  llvm-config = "$LLVM_BIN/llvm-config"
  # TODO(danakj): We don't ship this in the clang toolchain package.
+
+diff --git a/tools/clang/scripts/build.py b/tools/clang/scripts/build.py
+index 5f89b36..37f3216 100644
+--- a/tools/clang/scripts/build.py
++++ b/tools/clang/scripts/build.py
+@@ -458,6 +458,13 @@
+ 
+ def AddCMakeToPath():
+   """Download CMake and add it to PATH."""
++  if sys.platform == 'linux' and platform.machine() == 'aarch64':
++    # The upstream Linux archive contains x86_64 executables.
++    cmake = '/usr/bin/cmake'
++    if not os.path.isfile(cmake) or not os.access(cmake, os.X_OK):
++      raise RuntimeError('Native ARM64 build requires /usr/bin/cmake')
++    os.environ['PATH'] = '/usr/bin' + os.pathsep + os.environ.get('PATH', '')
++    return
+   if sys.platform == 'win32':
+     zip_name = 'cmake-3.31.12-windows-x86_64.zip'
+     dir_name = ['cmake-3.31.12-windows-x86_64', 'bin']
