@@ -7,7 +7,7 @@ on:
         description: 'One measured large dependency'
         required: true
         type: choice
-        options: [hunspell, wasm-corpus, tflite]
+        options: [hunspell, wasm-corpus, tflite, catapult, litert, jetstream-main, jetstream-v3]
 
 permissions:
   contents: read
@@ -46,6 +46,10 @@ jobs:
             hunspell) target="$src/third_party/hunspell_dictionaries";;
             wasm-corpus) target="$src/testing/libfuzzer/fuzzers/wasm_corpus";;
             tflite) target="$src/third_party/tflite/src";;
+            catapult) target="$src/third_party/catapult";;
+            litert) target="$src/third_party/litert/src";;
+            jetstream-main) target="$src/third_party/jetstream/main";;
+            jetstream-v3) target="$src/third_party/jetstream/v3.0";;
             *) exit 2;;
           esac
           test "$(realpath -e -- "$target")" = "$target"
