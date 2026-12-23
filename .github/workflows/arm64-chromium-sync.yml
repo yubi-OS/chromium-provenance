@@ -28,6 +28,10 @@ on:
         description: 'Check runner setup only; no checkout or Chromium sync'
         type: boolean
         default: false
+      git_only_resume:
+        description: 'Resume pinned Git dependencies only, via system Python for at most four minutes'
+        type: boolean
+        default: false
       resume_ubuntu:
         description: 'Require the existing pinned checkout on the ubuntu runner'
         type: boolean
@@ -238,7 +242,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify resume target before host writes
-        if: inputs.resume_ubuntu
+        if: inputs.resume_ubuntu || inputs.git_only_resume
         env:
           ACTUAL_RUNNER: ${{ runner.name }}
         run: |
@@ -310,9 +314,13 @@ jobs:
           printf 'version=%s\ncommit=%s\n' "$ver" "$sha" | tee evidence/pin.txt
 
       - name: depot_tools
+        env:
+          GIT_ONLY_RESUME: ${{ inputs.git_only_resume }}
         run: |
           set -euo pipefail
-          if [ ! -d "$BUILD_ROOT/depot_tools/.git" ]; then
+          if [ "$GIT_ONLY_RESUME" = true ]; then
+            test "$(git -C "$BUILD_ROOT/depot_tools" rev-parse --verify HEAD)" = f16280dcfa3b87960a46ddd57f019f0f6a66c683
+          elif [ ! -d "$BUILD_ROOT/depot_tools/.git" ]; then
             git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$BUILD_ROOT/depot_tools"
           else
             git -C "$BUILD_ROOT/depot_tools" pull --ff-only
@@ -384,6 +392,7 @@ jobs:
           fi
 
       - name: CIPD linux-arm64 guard
+        if: ${{ !inputs.git_only_resume }}
         working-directory: ${{ env.BUILD_ROOT }}
         run: |
           set -euo pipefail
@@ -400,6 +409,8 @@ jobs:
       - name: gclient sync (no hooks, throttled)
         working-directory: ${{ env.BUILD_ROOT }}
         timeout-minutes: 480
+        env:
+          GIT_ONLY_RESUME: ${{ inputs.git_only_resume }}
         run: |
           set -euo pipefail
           export PATH="$BUILD_ROOT/depot_tools:$PATH"
@@ -417,8 +428,30 @@ jobs:
               "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$PINNED_SHA" "$depot_rev"
             printf 'Boot ID: %s\n' "$boot_id"
           } | tee "$log_dir/sync.log"
-          PYTHONUNBUFFERED=1 nice -n 19 ionice -c3 gclient sync --nohooks --no-history --jobs 1 2>&1 \
-            | tee -a "$log_dir/sync.log"
+          if [ "$GIT_ONLY_RESUME" = true ]; then
+            test "$(findmnt -n -o UUID -T "$BUILD_ROOT")" = 57efa9d9-e082-4fa7-a7ae-0808b48012bd
+            test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+            script="$BUILD_ROOT/depot_tools/gclient.py"
+            [ -f "$script" ] && [ ! -L "$script" ] || exit 1
+            test "$(git hash-object --no-filters -- "$script")" = dac8d4bed3fd8ba11ac8a54de18600d41e221a13
+            printf '%s mode=git-only system-python budget=240s; no hooks, CIPD or GCS\n' "$(date -u +%FT%TZ)" | tee -a "$log_dir/sync.log"
+            set +e
+            DEPOT_TOOLS_COLLECT_METRICS=0 PYTHONUNBUFFERED=1 timeout --kill-after=15s 240s nice -n 19 ionice -c3 python3 -B "$script" sync --verbose --nohooks --noprehooks --no-history --jobs 1 --ignore-dep-type cipd --ignore-dep-type gcs 2>&1 \
+              | tee -a "$log_dir/sync.log"
+            statuses=("${PIPESTATUS[@]}")
+            set -e
+            printf '%s mode=git-only exit=%s tee=%s boot=%s\n' "$(date -u +%FT%TZ)" "${statuses[0]}" "${statuses[1]}" "$(cat /proc/sys/kernel/random/boot_id)" | tee -a "$log_dir/sync.log"
+            [ "${statuses[1]}" = 0 ] || exit "${statuses[1]}"
+            if [ "${statuses[0]}" = 124 ]; then
+              echo '::warning::Git-only diagnostic reached its planned four-minute cap'
+              exit 124
+            fi
+            [ "${statuses[0]}" = 0 ] || exit "${statuses[0]}"
+            test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          else
+            PYTHONUNBUFFERED=1 nice -n 19 ionice -c3 gclient sync --nohooks --no-history --jobs 1 2>&1 \
+              | tee -a "$log_dir/sync.log"
+          fi
           git -C src rev-parse HEAD | grep -q "^$PINNED_SHA\$" \
             || { echo "::error::gclient moved src off $PINNED_SHA"; exit 1; }
           { date -u +%FT%TZ; nproc; free -h; df -h "$BUILD_ROOT"; } | tee "$GITHUB_WORKSPACE/evidence/resources-after-sync.txt"
@@ -436,6 +469,7 @@ jobs:
           fi
 
       - name: Generated files from DEPS hooks (lastchange family)
+        if: ${{ !inputs.git_only_resume }}
         run: |
           set -euo pipefail
           python3 scripts/ci/run_selected_hooks.py --root "$BUILD_ROOT" | tee evidence/hooks.txt
@@ -444,6 +478,7 @@ jobs:
           tee -a evidence/hooks.txt < "$SRC/build/util/LASTCHANGE"
 
       - name: Stage aarch64 host tools (gn, gperf, node, tsc, sysroots)
+        if: ${{ !inputs.git_only_resume }}
         working-directory: ${{ env.SRC }}
         run: |
           set -euo pipefail
@@ -519,6 +554,7 @@ jobs:
           done
 
       - name: gn gen smoke check (out/arm64-qual)
+        if: ${{ !inputs.git_only_resume }}
         working-directory: ${{ env.SRC }}
         run: |
           set -euo pipefail
