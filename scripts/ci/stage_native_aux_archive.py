@@ -130,7 +130,9 @@ def main(root,boot,key):
     realdir(parent,dev); health(boot)
     if os.path.lexists(dest): raise ValueError('Existing destination preserved; verify independently')
     ready=parent/('.antimony-'+key+'-'+profile['sha'][:16]+'.stage')
-    if os.path.lexists(ready): raise ValueError('Previous staging tree preserved; verify before retry')
+    if os.path.lexists(ready):
+        if key!='libxml2' or stat.S_IMODE(realdir(ready,dev).st_mode)!=0o700:
+            raise ValueError('Previous staging tree preserved; verify before retry')
     with tempfile.TemporaryFile(dir='/dev/shm') as payload:
         download(profile,payload)
         tool=tarfile.open(fileobj=payload, mode='r:*') if profile['format']=='tar' else zipfile.ZipFile(payload)
@@ -145,49 +147,115 @@ def main(root,boot,key):
                 if hashlib.sha256(arbytes).hexdigest()!='f2f584882a5c5fc101135db7e196cc170ce4f64e5f5768a5c685c982a454706c':
                     raise ValueError('Static library SHA differs')
                 verify_ar('lib/libncursesw.a',arbytes)
-            ready.mkdir(mode=0o700)
-            t=time.monotonic(); total=0; files=0; receipts=[]
-            for n,kind,amount,mode,target,m in sorted(rows,key=lambda r:(r[1]=='link',r[0].count('/'),r[0])):
-                if not n: continue
+            if not os.path.lexists(ready):
+                ready.mkdir(mode=0o700)
+            rs=realdir(ready,dev)
+            ordered=[r for r in sorted(rows,key=lambda r:(r[1]=='link',r[0].count('/'),r[0])) if r[0]]
+            groups=[ordered[i:i+400] for i in range(0,len(ordered),400)] if key=='libxml2' else [ordered]
+            # Group receipts bind the immutable archive and the original owned stage inode.
+            marker=ready/'.antimony-parts'
+            if any(n.startswith('.antimony-parts') for n,*_ in ordered):
+                raise ValueError('Reserved staging path')
+            if not os.path.lexists(marker): marker.mkdir(mode=0o700)
+            realdir(marker,dev)
+            token={'sha256':profile['sha'],'device':rs.st_dev,'inode':rs.st_ino,'groups':len(groups)}
+            def read_record(path):
+                if not os.path.lexists(path): return None
+                st=path.lstat()
+                if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_dev!=dev or st.st_size>1024**2:
+                    raise ValueError('Unexpected receipt preserved')
+                return json.loads(path.read_text())
+            def record(path,value):
+                with path.open('x') as f:
+                    json.dump(value,f,sort_keys=True); f.flush();os.fsync(f.fileno())
+            planpath=marker/'plan.json'
+            previous=read_record(planpath)
+            if previous is None: record(planpath,token)
+            elif previous!=token: raise ValueError('Stage inode/archive does not match prior receipt')
+            done=[]; missing=[]
+            for i,group in enumerate(groups):
+                value=read_record(marker/f'group-{i:03}.json')
+                if value is None: missing.append(i)
+                else:
+                    if value.get('token')!=token or value.get('index')!=i or len(value.get('receipts',[]))!=sum(r[1]!='dir' for r in group):
+                        raise ValueError('Prior group receipt differs')
+                    done.extend(value['receipts'])
+            print(f'stage=native-aux-resume profile={key} groups={len(groups)} remaining={len(missing)}',flush=True)
+            if missing:
+                i=missing[0]; group=groups[i]; t=time.monotonic(); total=0; files=0; receipts=[]
+                for n,kind,amount,mode,target,m in group:
+                    health(boot)
+                    path=ready/n
+                    path.parent.mkdir(parents=True,exist_ok=True)
+                    realdir(path.parent,dev)
+                    if kind=='dir':
+                        path.mkdir(mode=0o755,exist_ok=True); realdir(path,dev);continue
+                    if kind=='link':
+                        if os.path.lexists(path):
+                            if not path.is_symlink() or os.readlink(path)!=target:
+                                raise ValueError('Existing different symlink preserved')
+                        else: os.symlink(target,path)
+                        receipts.append((n,kind,target));continue
+                    src=tool.extractfile(m) if profile['format']=='tar' else tool.open(m)
+                    h=hashlib.sha256();count=0;existing=0
+                    if os.path.lexists(path):
+                        st=path.lstat()
+                        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_dev!=dev or st.st_size>amount or stat.S_IMODE(st.st_mode) not in (mode,0o644):
+                            raise ValueError('Existing unexpected file preserved')
+                        existing=st.st_size
+                    with src:
+                        # Recover only a byte-identical existing prefix. Never truncate or replace.
+                        if os.path.lexists(path):
+                            with path.open('rb') as f:
+                                while count<existing:
+                                    block=src.read(min(262144,existing-count))
+                                    if not block or f.read(len(block))!=block:
+                                        raise ValueError('Unexpected existing file bytes preserved')
+                                    count+=len(block);h.update(block)
+                        if not os.path.lexists(path) or count<amount:
+                            with path.open('ab' if os.path.lexists(path) else 'xb') as f:
+                                for block in iter(lambda:src.read(262144),b''):
+                                    count+=len(block);total+=len(block)
+                                    if count>amount: raise ValueError('File exceeded measured length')
+                                    h.update(block);f.write(block)
+                                    time.sleep(max(0,total/RATE-(time.monotonic()-t)))
+                                f.flush();os.fsync(f.fileno())
+                        if src.read(1): raise ValueError('Unexpected trailing data')
+                    if stat.S_IMODE(path.stat().st_mode)!=mode: os.chmod(path,mode)
+                    if count!=amount: raise ValueError('Truncated file')
+                    with path.open('rb') as f:
+                        if hashlib.file_digest(f,'sha256').hexdigest()!=h.hexdigest(): raise ValueError('Readback mismatch')
+                    files+=1
+                    time.sleep(max(0,files/500-(time.monotonic()-t)))
+                    receipts.append((n,kind,h.hexdigest()))
                 health(boot)
-                path=ready/n
-                path.parent.mkdir(parents=True,exist_ok=True)
-                realdir(path.parent,dev)
-                if kind=='dir':
-                    path.mkdir(mode=0o755,exist_ok=True)
-                    realdir(path,dev);continue
-                if kind=='link':
-                    os.symlink(target,path)
-                    if os.readlink(path)!=target: raise ValueError('Link readback mismatch')
-                    receipts.append((n,kind,target));continue
-                src=tool.extractfile(m) if profile['format']=='tar' else tool.open(m)
-                h=hashlib.sha256();count=0
-                with src, path.open('xb') as f:
-                    for block in iter(lambda:src.read(262144),b''):
-                        count+=len(block); total+=len(block)
-                        if count>amount: raise ValueError('File exceeded measured length')
-                        h.update(block);f.write(block)
-                        time.sleep(max(0,total/RATE-(time.monotonic()-t)))
-                    f.flush();os.fsync(f.fileno())
-                os.chmod(path,mode)
-                if count!=amount: raise ValueError('Truncated file')
-                with path.open('rb') as f:
-                    if hashlib.file_digest(f,'sha256').hexdigest()!=h.hexdigest(): raise ValueError('Readback mismatch')
-                files+=1
-                time.sleep(max(0,files/500-(time.monotonic()-t)))
-                receipts.append((n,kind,h.hexdigest()))
-            for n,kind,_,_,target,_ in rows:
+                record(marker/f'group-{i:03}.json',{'token':token,'index':i,'receipts':receipts})
+                print(f'stage=native-aux-group-verified profile={key} group={i} entries={len(group)} written_bytes={total} remaining={len(missing)-1}',flush=True)
+                if key=='libxml2': return
+                done.extend(receipts)
+            for n,kind,_,_,target,_ in ordered:
                 if kind=='link':
                     resolved=(ready/n).resolve(strict=False)
                     if not resolved.is_relative_to(ready):
                         raise ValueError('Archive link resolves outside staged root')
+            # Reject unexpected objects in this exact private staging root, not elsewhere.
+            allowed={n for n,*_ in ordered}
+            allowed.update(str(p) for n in list(allowed) for p in PurePosixPath(n).parents if str(p)!='.')
+            for directory,subdirs,names in os.walk(ready,followlinks=False):
+                rel=Path(directory).relative_to(ready)
+                if rel==Path('.antimony-parts'): continue
+                if rel==Path('.') and '.antimony-parts' in subdirs: subdirs.remove('.antimony-parts')
+                for name in subdirs+names:
+                    if str(rel/name) not in allowed:
+                        raise ValueError('Unexpected staged path preserved')
+            files=sum(row[1]=='file' for row in done)
             if files!=profile['files']:
                 raise ValueError('Unexpected staged file count')
             health(boot)
             receipt={'profile':key,'sha256':profile['sha'],'boot':boot,'members':profile['members'],'files':files,
-                     'manifest_sha256':hashlib.sha256(json.dumps(receipts,separators=(',',':')).encode()).hexdigest()}
-            with (ready/'.antimony-archive-receipt.json').open('x') as f:
-                json.dump(receipt,f,sort_keys=True); f.flush();os.fsync(f.fileno())
+                     'manifest_sha256':hashlib.sha256(json.dumps(done,separators=(',',':')).encode()).hexdigest()}
+            record(ready/'.antimony-archive-receipt.json',receipt)
+            total=sum(r[2] for r in ordered if r[1]=='file')
             realdir(ready,dev);health(boot)
             # Linux renameat2 with RENAME_NOREPLACE preserves any concurrently created destination.
             libc=ctypes.CDLL(None,use_errno=True)
