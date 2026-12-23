@@ -12,6 +12,7 @@ on:
           - graphics-small
           - core-small
           - ots-diagnostic
+          - ots-medium
 
 permissions:
   contents: read
@@ -77,6 +78,7 @@ jobs:
           batches = {
               "core-small": ("src/third_party/farmhash/src", "src/third_party/readability/src"),
               "ots-diagnostic": ("src/third_party/ots/src",),
+              "ots-medium": ("src/third_party/ots/src",),
               "graphics-small": ("src/third_party/libva-fake-driver/src",
                                  "src/third_party/wayland-protocols/src",
                                  "src/third_party/ots/src"),
@@ -177,7 +179,8 @@ jobs:
                   os.close(fd)
 
           def low_limits():
-              resource.setrlimit(resource.RLIMIT_FSIZE, (8 * 1024**2, 8 * 1024**2))
+              pack_limit = (16 if batch_name == "ots-medium" else 8) * 1024**2
+              resource.setrlimit(resource.RLIMIT_FSIZE, (pack_limit, pack_limit))
               resource.setrlimit(resource.RLIMIT_AS, (512 * 1024**2, 512 * 1024**2))
 
 
@@ -234,7 +237,7 @@ jobs:
                       git("remote", "add", "origin", remote)
                       print(f"stage=dependency-fetch-start pin={pin}", flush=True)
                       trace = td / "fetch-trace.json"
-                      if batch_name == "ots-diagnostic":
+                      if batch_name in {"ots-diagnostic", "ots-medium"}:
                           env["GIT_TRACE2_EVENT"] = str(trace)
                       try:
                           git("fetch", "--progress", "--no-tags", "--depth=1", "origin", pin, timeout=30)
