@@ -15,20 +15,30 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
         include:
-          - dependency: openh264rs
-            remote: https://chromium.googlesource.com/chromium/third_party/openh264rs.git
-            pin: 2449f95940a399df7dc6369b71341b7588dfda8c
-          - dependency: angle
-            remote: https://chromium.googlesource.com/angle/angle.git
-            pin: a7c669049dfa4981aa817c3132148d7e765645e2
-          - dependency: icu
-            remote: https://chromium.googlesource.com/chromium/deps/icu.git
-            pin: d3c612f4414600bd06a68db89944df130b5bc248
-          - dependency: v8
-            remote: https://chromium.googlesource.com/v8/v8.git
-            pin: ac27cdef9f6b34eb0df0842974001cc4fcca4dbc
+          - dependency: openh264
+            remote: https://chromium.googlesource.com/external/github.com/cisco/openh264
+            pin: 1bca62311e447fd9c39fc93de2c4b96cd5ce971c
+          - dependency: openscreen
+            remote: https://chromium.googlesource.com/openscreen
+            pin: f054d85ef869fc3bb267a11abe36f038b6cd8e5c
+          - dependency: canvas-bench
+            remote: https://chromium.googlesource.com/chromium/canvas_bench.git
+            pin: a7b40ea5ae0239517d78845a5fc9b12976bfc732
+          - dependency: webvr-info
+            remote: https://chromium.googlesource.com/external/github.com/toji/webvr.info.git
+            pin: c58ae99b9ff9e2aa4c524633519570bf33536248
+          - dependency: breakpad
+            remote: https://chromium.googlesource.com/breakpad/breakpad.git
+            pin: 94c818ea27482d8a8d32b0c8de50cbca0270db9a
+          - dependency: crabbyavif
+            remote: https://chromium.googlesource.com/external/github.com/webmproject/CrabbyAvif.git
+            pin: c6cd4481e0da25645fdaa5cfa8c76ebfbd7c3b66
+          - dependency: nlohmann-json
+            remote: https://chromium.googlesource.com/external/github.com/nlohmann/json.git
+            pin: 55f93686c01528224f448c19128836e7df245f72
     steps:
       - name: Measure the exact pinned pack and tree without checkout
         shell: bash
