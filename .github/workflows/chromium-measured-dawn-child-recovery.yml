@@ -1,0 +1,78 @@
+name: Chromium measured Dawn child recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'One measured Dawn child or bounded small group'
+        required: true
+        type: choice
+        options: [small-quad, dawn-egl-registry, dawn-opengl-registry, dawn-directx-headers, dawn-directx-shader-compiler, dawn-glfw3, dawn-webgpu-cts, dawn-webgpu-headers]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chromium-high-mem
+  cancel-in-progress: false
+
+jobs:
+  recover-reviewed-dawn-child:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Recover exact nested Dawn inputs without touching unrelated files
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PROFILE: ${{ inputs.profile }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          umask 022
+          test "$ACTUAL_RUNNER" = ubuntu
+          root=$(realpath -e -- /mnt/extended/chromium-build)
+          test "$root" = /srv/chromium-ci/chromium-build
+          src="$root/src"
+          case "$PROFILE" in
+            small-quad) profiles=(dawn-egl-registry dawn-directx-headers dawn-glfw3 dawn-webgpu-headers);;
+            dawn-egl-registry|dawn-opengl-registry|dawn-directx-headers|dawn-directx-shader-compiler|dawn-glfw3|dawn-webgpu-cts|dawn-webgpu-headers) profiles=("$PROFILE");;
+            *) exit 2;;
+          esac
+          test "$(realpath -e -- "$src/third_party/dawn")" = "$src/third_party/dawn"
+          test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$src/third_party/dawn")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+          test "$(git -C "$src" rev-parse --verify HEAD)" = 320e043c27115e490236803d38a3bac84239eff5
+          test "$(git hash-object --no-filters -- "$src/DEPS")" = 28fd564cb21d0747a8b448ce59fb72045f32912d
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          python3 -I -B -c 'import shutil,sys; assert all(shutil.disk_usage(p).free >= 768*1024**2 for p in sys.argv[1:])' /dev/shm "$root"
+          boot=$(cat /proc/sys/kernel/random/boot_id)
+          printf '%s boot=%s stage=measured-large-preflight\n' "$(date -u +%FT%TZ)" "$boot"
+          for profile in "${profiles[@]}"; do
+            case "$profile" in
+              dawn-egl-registry) target="$src/third_party/dawn/third_party/EGL-Registry/src";;
+              dawn-opengl-registry) target="$src/third_party/dawn/third_party/OpenGL-Registry/src";;
+              dawn-directx-headers) target="$src/third_party/dawn/third_party/directx-headers/src";;
+              dawn-directx-shader-compiler) target="$src/third_party/dawn/third_party/directx-shader-compiler/src";;
+              dawn-glfw3) target="$src/third_party/dawn/third_party/glfw3/src";;
+              dawn-webgpu-cts) target="$src/third_party/dawn/third_party/webgpu-cts";;
+              dawn-webgpu-headers) target="$src/third_party/dawn/third_party/webgpu-headers/src";;
+              *) exit 2;;
+            esac
+            test "$(realpath -e -- "$target")" = "$target"
+            test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$target")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+            timeout --kill-after=10s 350s nice -n 19 ionice -c3 python3 -I -B scripts/ci/stage_large_dawn.py "$root" "$boot" "$profile"
+            test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+            test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          done
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          printf '%s boot=%s stage=measured-large-postflight\n' "$(date -u +%FT%TZ)" "$boot"
