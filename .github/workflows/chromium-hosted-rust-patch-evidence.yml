@@ -1,0 +1,62 @@
+name: Chromium hosted Rust patch preparation evidence
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: chromium-hosted-rust-patch-evidence
+  cancel-in-progress: false
+
+jobs:
+  prepare-pinned-rust:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Verify the exact native Rust patch sequence without compiling
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d "${RUNNER_TEMP:?}/rust-patch.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir "$work/home"
+          export HOME="$work/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+          base=96a18bf5ffa2b24f9cf3d1c731a9eb121c1acad9
+          already=937145bcebff9cafefdbad652b7463a8ed04fe1f
+          fork=41089d07a0a2afc16adfe28a760d94d73d7298a4
+          commits=(2b90db31f806d8aa5168ed6c0c9a701e6e052eb8 7aa8cbec90eec97dcc24d4fef08c31b936b111ab 2b46ff9a850e100213eb5c593355143e66350aa6 e44056b967f96d3200e184aa7903c81c894749bb)
+          repo="$work/rust"
+          git init -q --template= "$repo"
+          git -C "$repo" config gc.auto 0
+          git -C "$repo" config fetch.unpackLimit 1
+          git -C "$repo" config pack.threads 1
+          fetch() {
+            timeout --kill-after=5s 180s python3 -I -B -c 'import os,resource,sys; resource.setrlimit(resource.RLIMIT_FSIZE,(134217728,134217728)); os.execvp(sys.argv[1],sys.argv[1:])' git -C "$repo" -c http.followRedirects=false fetch --depth="$1" --no-tags --recurse-submodules=no "$2" "$3"
+            test "$(git -C "$repo" rev-parse --verify 'FETCH_HEAD^{commit}')" = "$3"
+          }
+          fetch 1 https://chromium.googlesource.com/external/github.com/rust-lang/rust "$base"
+          git -C "$repo" -c checkout.workers=1 checkout --detach "$base"
+          # The Chromium-pinned upstream helper would skip this already-ancestor
+          # commit; primary full-history compare verified the exact base and ancestor.
+          printf 'stage=rust-evidence-existing-ancestor base=%s ancestor=%s\n' "$base" "$already"
+          fetch 5 https://github.com/rust-lang/rust.git "${commits[3]}"
+          parent="$fork"
+          for commit in "${commits[@]}"; do
+            test "$(git -C "$repo" rev-parse "$commit^")" = "$parent"
+            parent="$commit"
+            # Exact GetGitMetadataEnv from pinned Chromium build.py.
+            date=$(git -C "$repo" log -1 --format=%cI HEAD)
+            GIT_AUTHOR_NAME='Dummy Author' GIT_AUTHOR_EMAIL='none@none.com' GIT_COMMITTER_NAME='Dummy Committer' GIT_COMMITTER_EMAIL='none@none.com' GIT_AUTHOR_DATE="$date" GIT_COMMITTER_DATE="$date" \
+              git -C "$repo" cherry-pick --keep-redundant-commits --no-gpg-sign "$commit"
+            printf 'stage=rust-evidence-cherry-pick source=%s head=%s tree=%s\n' "$commit" "$(git -C "$repo" rev-parse HEAD)" "$(git -C "$repo" rev-parse 'HEAD^{tree}')"
+          done
+          test -z "$(git -C "$repo" -c core.preloadIndex=false -c index.threads=1 status --porcelain=v1 --untracked-files=no)"
+          git -C "$repo" ls-tree -r "$base" | awk '$1=="160000"' > "$work/base-gitlinks"
+          git -C "$repo" ls-tree -r HEAD | awk '$1=="160000"' > "$work/prepared-gitlinks"
+          cmp "$work/base-gitlinks" "$work/prepared-gitlinks"
+          test "$(wc -l < "$work/base-gitlinks")" = 13
+          printf 'stage=rust-prepared-evidence base=%s head=%s tree=%s base_committer=%s gitlinks=13\n' "$base" "$(git -C "$repo" rev-parse HEAD)" "$(git -C "$repo" rev-parse 'HEAD^{tree}')" "$(git -C "$repo" log -1 --format=%cI "$base")"
+          cat "$work/base-gitlinks"
