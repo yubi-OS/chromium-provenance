@@ -2,6 +2,15 @@ name: Chromium dependency checkout canary
 
 on:
   workflow_dispatch:
+    inputs:
+      scope:
+        description: 'Sample metadata or inventory every active direct dependency'
+        required: true
+        type: choice
+        default: inventory
+        options:
+          - inventory
+          - sample
 
 permissions:
   contents: read
@@ -25,6 +34,7 @@ jobs:
         shell: bash
         env:
           ACTUAL_RUNNER: ${{ runner.name }}
+          AUDIT_SCOPE: ${{ inputs.scope }}
         run: |
           set -euo pipefail
           test "$ACTUAL_RUNNER" = ubuntu
@@ -189,6 +199,10 @@ jobs:
 
               sys.addaudithook(read_only)
               plan = {}
+              source_urls = {}
+              scope = os.getenv("AUDIT_SCOPE", "")
+              if scope not in {"inventory", "sample"}:
+                  raise SystemExit("Unknown inventory scope")
               counts = {"active_without_pin": 0, "duplicate": 0}
               sha = re.compile(r"[0-9a-f]{40}")
               safe_name = re.compile(r"src(?:/[a-zA-Z0-9_.+-]+)+")
@@ -222,6 +236,7 @@ jobs:
                               counts["duplicate"] += 1
                               continue
                           plan[name] = pin
+                          source_urls[name] = url.rpartition("@")[0]
                       return 0
 
                   gclient.GitDependency.CreateSCM = no_scm
@@ -289,7 +304,9 @@ jobs:
                       try:
                           marker = os.stat(".git", dir_fd=fd, follow_symlinks=False)
                       except FileNotFoundError:
-                          return "git_metadata_absent", None
+                          with os.scandir(fd) as entries:
+                              empty = next(entries, None) is None
+                          return ("empty_placeholder" if empty else "nonempty_without_git"), None
                   finally:
                       os.close(fd)
                   base = parts + (".git",)
@@ -334,7 +351,9 @@ jobs:
                       pin = found[0] if len(found) == 1 else ""
                   return ("head", pin) if sha.fullmatch(pin) else ("ref_unresolved", None)
 
-              sample_count = min(len(matching), 16)
+              if len(matching) > 192 or len(matching) != len(plan) or counts["active_without_pin"]:
+                  raise SystemExit("Unexpected active pin inventory; no checkout metadata reads")
+              sample_count = len(matching) if scope == "inventory" else min(len(matching), 16)
               selected = [matching[i * (len(matching)-1) // max(1, sample_count-1)]
                           for i in range(sample_count)]
               buckets = Counter()
@@ -349,7 +368,12 @@ jobs:
                   if status == "head":
                       status = "metadata_pin_matches" if head == plan[name] else "metadata_pin_differs"
                   buckets[status] += 1
-                  print(f"stage=checkout-canary-path path={name} result={status}", flush=True)
+                  url = source_urls[name]
+                  mirror = bool(re.fullmatch(r"https://chromium\.googlesource\.com/[a-zA-Z0-9_./+-]+", url))
+                  line = f"stage=checkout-canary-path path={name} pin={plan[name]} result={status} mirror={int(mirror)}"
+                  if name == "src/third_party/ots/src" and mirror:
+                      line += " source=" + url
+                  print(line, flush=True)
               print("stage=checkout-canary-complete " + " ".join(f"{k}={v}" for k,v in sorted(buckets.items())), flush=True)
           PY
           test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
