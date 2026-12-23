@@ -30,10 +30,29 @@ PACK_LIMIT = 48 * MIB
 META_LIMIT = 64 * MIB
 SPLIT_FINAL = False
 OBJECT = re.compile(b"[0-9a-f]{40}")
+OVERSIZED = ()
+PARENT = None
 
 def set_profile(name):
-    global PIN, REMOTE, EXPECTED, RELPATH, SLUG, PACK_LIMIT, META_LIMIT, SPLIT_FINAL, MAX_CHUNK_BYTES
+    global PIN, REMOTE, EXPECTED, RELPATH, SLUG, PACK_LIMIT, META_LIMIT, SPLIT_FINAL, MAX_CHUNK_BYTES, OVERSIZED, PARENT
     if name == "dawn":
+        return
+    if name == "swiftshader":
+        PIN = "cddb5c91b23ff70a1f607ea31610aa0d7f4b5ad5"
+        REMOTE = "https://swiftshader.googlesource.com/SwiftShader.git"
+        EXPECTED = (1352524302, 14392, 337897177, 9)
+        RELPATH, SLUG = "third_party/swiftshader", name
+        PACK_LIMIT, META_LIMIT, SPLIT_FINAL = 112 * MIB, 128 * MIB, True
+        OVERSIZED = (("tests/regres/testlists/vk-master-NOT_SUPPORTED.txt", "016379ae03701d582062c214b6211801732e5efe", "100644", 337897177),)
+        return
+    if name == "angle-vk-gl-cts":
+        PIN = "dc51d716a70671743b3d339ca283cc66d0e33ec4"
+        REMOTE = "https://chromium.googlesource.com/external/github.com/KhronosGroup/VK-GL-CTS"
+        EXPECTED = (1706988475, 8539, 78755014, 0)
+        RELPATH, SLUG = "third_party/angle/third_party/VK-GL-CTS/src", name
+        PARENT = ("third_party/angle", "a7c669049dfa4981aa817c3132148d7e765645e2", "ba604f6dcb9287041e3daaf689d7a24879062f41")
+        PACK_LIMIT, META_LIMIT, SPLIT_FINAL = 72 * MIB, 96 * MIB, True
+        OVERSIZED = (("android/cts/main/src/vk-main-2024-03-01-part1.txt", "22287910623709be648bfbb3cb7134f0a32a9440", "100644", 78755014), ("android/cts/main/src/vk-main-2024-03-01-part2.txt", "c661342f6bdaf05629190922ca610cff7e79601c", "100644", 67859629))
         return
     if name in {"hunspell", "wasm-corpus", "tflite", "catapult", "litert", "jetstream-main", "jetstream-v3"}:
         profile = {
@@ -263,6 +282,131 @@ def put(proc, entry, target, dev, pace, temps):
     if not existing(entry, target, dev):
         raise ValueError("Placed file not visible after write")
 
+def oversize_record(entry, target, info):
+    return json.dumps({"pin": PIN, "path": entry.name, "oid": entry.oid,
+                       "size": entry.size, "device": info.st_dev,
+                       "inode": info.st_ino}, sort_keys=True)
+
+def stage_oversized(repo, entry, ready, scratch, dev, boot):
+    """Place at most one verified 64 MiB range per invocation, into owned scratch."""
+    target = destination(ready, entry.name, dev)
+    marker = scratch / ("oversize-complete-" + entry.oid + ".json")
+    part = scratch / ("oversize-" + entry.oid + ".part")
+    if os.path.lexists(target):
+        info = target.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_dev != dev or
+                info.st_uid != os.getuid() or info.st_size != entry.size or
+                stat.S_IMODE(info.st_mode) != 0o644):
+            raise ValueError("Unexpected oversized file already in staging")
+        receipt = oversize_record(entry, target, info)
+        if not text_record(marker, receipt):
+            if not existing(entry, target, dev):
+                raise ValueError("Interrupted oversized placement failed verification")
+            write_record(marker, receipt)
+        if os.path.lexists(part):
+            p = part.lstat()
+            if (p.st_dev, p.st_ino) != (info.st_dev, info.st_ino):
+                raise ValueError("Unrecognized oversized partial preserved")
+            part.unlink()
+        return False
+    if os.path.lexists(marker):
+        raise ValueError("Oversized completion receipt without its file")
+    if not os.path.lexists(part):
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+    info = part.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_dev != dev or stat.S_IMODE(info.st_mode) not in (0o600, 0o644)
+            or info.st_nlink != 1 or info.st_size > entry.size
+            or (info.st_size != entry.size and info.st_size % MAX_CHUNK_BYTES)):
+        raise ValueError("Unrecognized or interrupted oversized partial preserved")
+    count = (entry.size + MAX_CHUNK_BYTES - 1) // MAX_CHUNK_BYTES
+    current = (info.st_size + MAX_CHUNK_BYTES - 1) // MAX_CHUNK_BYTES
+    # Hash the entire immutable blob in tmpfs, retaining only the next range.
+    # All earlier receipt digests are independently re-derived from this blob.
+    digests = [hashlib.sha256() for _ in range(count)]
+    buf = bytearray()
+    position = 0
+    def consume(block):
+        nonlocal position
+        while block:
+            ix = position // MAX_CHUNK_BYTES
+            n = min(len(block), MAX_CHUNK_BYTES - (position % MAX_CHUNK_BYTES))
+            segment, block = block[:n], block[n:]
+            digests[ix].update(segment)
+            if ix == current:
+                buf.extend(segment)
+            position += n
+    proc = subprocess.Popen(["git", "-C", str(repo), "cat-file", "--batch"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        readblob(proc, entry, consume)
+    finally:
+        proc.stdin.close()
+        if proc.wait(timeout=10):
+            raise ValueError("Oversized object feeder failed")
+    if position != entry.size:
+        raise ValueError("Wrong oversized object length")
+    def range_receipt(ix):
+        return json.dumps({"pin": PIN, "oid": entry.oid, "path": entry.name,
+                           "index": ix, "start": ix * MAX_CHUNK_BYTES,
+                           "end": min((ix + 1) * MAX_CHUNK_BYTES, entry.size),
+                           "sha256": digests[ix].hexdigest(), "inode": info.st_ino,
+                           "device": dev}, sort_keys=True)
+    def receipt_path(ix):
+        return scratch / f"oversize-{entry.oid}-{ix:03d}.json"
+    for ix in range(current):
+        if not text_record(receipt_path(ix), range_receipt(ix)):
+            raise ValueError("Oversized partial lacks a verified range receipt; preserved")
+    if current < count:
+        if os.path.lexists(receipt_path(current)):
+            raise ValueError("Oversized receipt extends beyond verified partial")
+        expected = min(MAX_CHUNK_BYTES, entry.size - info.st_size)
+        if len(buf) != expected or hashlib.sha256(buf).digest() != digests[current].digest():
+            raise ValueError("Oversized range length/hash mismatch")
+        health(boot)
+        fd = os.open(part, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "r+b") as f:
+            now = os.fstat(f.fileno())
+            if (now.st_dev, now.st_ino, now.st_size) != (dev, info.st_ino, info.st_size):
+                raise ValueError("Oversized partial changed")
+            f.seek(info.st_size)
+            pace = Pace()
+            for i in range(0, len(buf), MIB // 4):
+                b = buf[i:i + MIB // 4]
+                pace.content(len(b))
+                if f.write(b) != len(b):
+                    raise IOError("Short oversized range write")
+            f.flush()
+            os.fsync(f.fileno())
+            f.seek(info.st_size)
+            h = hashlib.sha256()
+            left = expected
+            while left:
+                b = f.read(min(left, MIB // 4))
+                if not b:
+                    raise IOError("Oversized range readback short")
+                left -= len(b)
+                h.update(b)
+            if h.digest() != digests[current].digest():
+                raise IOError("Oversized range readback checksum differs")
+        health(boot)
+        write_record(receipt_path(current), range_receipt(current))
+        print(f"stage={SLUG}-oversize-range-verified oid={entry.oid} range={current+1}/{count} bytes={expected}", flush=True)
+        return True
+    # Finalization is deliberately its own read-only verification pass before
+    # an exclusive hard link places the complete pinned object in scratch.
+    os.chmod(part, 0o644)
+    if not existing(entry, part, dev):
+        raise ValueError("Oversized final full-object hash failed")
+    health(boot)
+    os.link(part, target, follow_symlinks=False)
+    info = target.lstat()
+    write_record(marker, oversize_record(entry, target, info))
+    part.unlink()
+    print(f"stage={SLUG}-oversize-file-verified oid={entry.oid} path={entry.name} bytes={entry.size}", flush=True)
+    return True
+
 def text_record(path, expected):
     if os.path.lexists(path):
         info = path.lstat()
@@ -323,10 +467,34 @@ def main(root, boot):
     original = safe_dir(dest, dev, False)
     if next(dest.iterdir(), None) is not None:
         raise ValueError("Large checkout destination is not an empty placeholder; preserved")
-    link = git(src, "ls-tree", "-z", ROOT_PIN, "--", RELPATH,
-               stdout=subprocess.PIPE, timeout=6).stdout
-    if link != f"160000 commit {PIN}\t{RELPATH}\0".encode():
-        raise ValueError("Chromium pinned root Git tree disagrees with measured checkout plan")
+    if PARENT:
+        parent_path, parent_pin, deps_blob = PARENT
+        parent = src / parent_path
+        safe_dir(parent, dev, False)
+        if parent.resolve(strict=True) != parent:
+            raise ValueError("Nested parent resolves through a link")
+        parent_link = git(src, "ls-tree", "-z", ROOT_PIN, "--", parent_path,
+                          stdout=subprocess.PIPE, timeout=6).stdout
+        if parent_link != f"160000 commit {parent_pin}\t{parent_path}\0".encode():
+            raise ValueError("Root gitlink for nested parent differs")
+        head = git(parent, "rev-parse", "--verify", "HEAD", stdout=subprocess.PIPE, timeout=5).stdout.strip()
+        if head.decode("ascii") != parent_pin:
+            raise ValueError("Installed nested parent pin differs")
+        deps = parent / "DEPS"
+        if not deps.is_file() or deps.is_symlink():
+            raise ValueError("Unexpected nested DEPS type")
+        digest = git(parent, "hash-object", "--no-filters", "--", "DEPS", stdout=subprocess.PIPE, timeout=5).stdout.strip()
+        if digest.decode("ascii") != deps_blob:
+            raise ValueError("Installed nested DEPS hash differs")
+        rel = str(Path(RELPATH).relative_to(parent_path))
+        link = git(parent, "ls-tree", "-z", parent_pin, "--", rel,
+                   stdout=subprocess.PIPE, timeout=6).stdout
+    else:
+        rel = RELPATH
+        link = git(src, "ls-tree", "-z", ROOT_PIN, "--", rel,
+                   stdout=subprocess.PIPE, timeout=6).stdout
+    if link != f"160000 commit {PIN}\t{rel}\0".encode():
+        raise ValueError("Pinned Git tree disagrees with measured checkout plan")
     scratch = root / f".chromium-{SLUG}-stage-{PIN}"
     if not os.path.lexists(scratch):
         scratch.mkdir(mode=0o700)
@@ -344,13 +512,19 @@ def main(root, boot):
         raw = git(repo, "ls-tree", "-r", "-l", "-z", PIN, timeout=15,
                   stdout=subprocess.PIPE).stdout
         entries = tree_plan(raw)
-        batch = list(groups(entries))
+        large = [e for e in entries if e.size > MAX_CHUNK_BYTES]
+        if tuple((e.name, e.oid, e.mode, e.size) for e in large) != OVERSIZED:
+            raise ValueError("Oversized Git blobs do not match exact hosted receipt")
+        batch = list(groups(e for e in entries if e.size <= MAX_CHUNK_BYTES))
         stamp = json.dumps({"pin": PIN, "listing": hashlib.sha256(raw).hexdigest(),
                             "device": original.st_dev, "inode": original.st_ino, "chunks": len(batch)}, sort_keys=True)
         if not text_record(scratch / "plan.json", stamp):
             if next(ready.iterdir(), None) is not None:
                 raise ValueError("Unrecognized prior recovery data preserved")
             write_record(scratch / "plan.json", stamp)
+        for entry in large:
+            if stage_oversized(repo, entry, ready, scratch, dev, boot):
+                return
         todo = []
         for ix, group in enumerate(batch):
             receipt = json.dumps({"plan": stamp, "index": ix, "entries": len(group),
