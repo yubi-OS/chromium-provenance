@@ -7,8 +7,11 @@ on:
         description: 'Select a reviewed dependency batch'
         required: true
         type: choice
-        default: inventory-small-b
+        default: inventory-small-f
         options:
+          - inventory-small-f
+          - inventory-small-g
+          - inventory-small-h
           - inventory-small-b
           - inventory-small-c
           - inventory-small-d
@@ -95,6 +98,9 @@ jobs:
           mount_dev = root.stat().st_dev
           base_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOATIME
           batches = {
+              "inventory-small-f": ["src/third_party/cld_3/src","src/third_party/disarm/src","src/third_party/fadec/src","src/third_party/fuzztest/src","src/third_party/sframe/src","src/third_party/ukey2/src","src/third_party/quic_trace/src","src/third_party/libFuzzer/src","src/third_party/libaddressinput/src","src/third_party/mac_alias/src","src/third_party/material_color_utilities/src","src/third_party/openh264rs/src"],
+              "inventory-small-g": ["src/third_party/nasm","src/third_party/openh264/src","src/third_party/openscreen/src","src/third_party/openxr/src","src/third_party/protobuf-javascript/src","src/third_party/securemessage/src","src/third_party/libipp/libipp","src/third_party/libsrtp","src/third_party/libunwind/src","src/third_party/libgav1/src","src/third_party/libvpx/source/libvpx","src/third_party/zstd/src"],
+              "inventory-small-h": ["src/third_party/cros_system_api","src/third_party/cros-components/src","src/agents/shared","src/chrome/test/data/perf/canvas_bench","src/chrome/test/data/perf/frame_rate/content","src/chrome/test/data/xr/webvr_info","src/third_party/anonymous_tokens/src","src/third_party/breakpad/breakpad","src/third_party/crabbyavif/src","src/third_party/domato/src","src/third_party/nlohmann_json/src","src/third_party/search_engines_data/resources"],
               "staged-harfbuzz": ("src/third_party/harfbuzz/src",),
               "staged-liblouis": ("src/third_party/liblouis/src",),
               "staged-vulkan-headers": ("src/third_party/vulkan-headers/src",),
