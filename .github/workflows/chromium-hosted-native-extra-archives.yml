@@ -1,0 +1,161 @@
+name: Chromium hosted native auxiliary archive sizing
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: chromium-hosted-native-aux-archives
+  cancel-in-progress: false
+
+jobs:
+  inventory-libxml2:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Measure upstream libxml2 archive without extracting
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          timeout --kill-after=5s 180s python3 -I -B - <<'PY'
+          import hashlib, os, posixpath, tarfile, tempfile, urllib.request
+          from collections import Counter
+
+          URL = 'https://commondatastorage.googleapis.com/chromium-browser-clang/tools/libxml2-v2.9.12.tar.gz'
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise ValueError('Unexpected archive redirect')
+
+          with tempfile.TemporaryFile(dir=os.environ['RUNNER_TEMP']) as f:
+              h = hashlib.sha256()
+              count = 0
+              with urllib.request.build_opener(NoRedirect).open(URL, timeout=30) as r:
+                  length = int(r.headers.get('Content-Length', '-1'))
+                  generation = r.headers.get('x-goog-generation', 'none')
+                  if r.status != 200 or not 0 < length <= 64 * 1024**2:
+                      raise ValueError('Unexpected archive size/status')
+                  for block in iter(lambda: r.read(262144), b''):
+                      count += len(block)
+                      if count > length:
+                          raise ValueError('Archive exceeds declared size')
+                      h.update(block)
+                      f.write(block)
+              if count != length:
+                  raise ValueError('Truncated archive')
+              f.seek(0)
+              totals = Counter()
+              seen = set()
+              expanded = largest = 0
+              with tarfile.open(fileobj=f, mode='r|*') as tf:
+                  for m in tf:
+                      totals['members'] += 1
+                      path = posixpath.normpath(m.name)
+                      if totals['members'] > 50000 or not 0 <= m.size <= 64 * 1024**2:
+                          raise ValueError('Archive inventory outside budget')
+                      if not m.name or len(m.name) > 1024 or m.name.startswith('/') or '..' in m.name.split('/') or path in seen:
+                          raise ValueError('Unsafe or duplicate archive path')
+                      seen.add(path)
+                      if m.isfile():
+                          totals['files'] += 1
+                          expanded += m.size
+                          largest = max(largest, m.size)
+                          if expanded > 256 * 1024**2:
+                              raise ValueError('Archive expansion budget exceeded')
+                      elif m.isdir():
+                          totals['dirs'] += 1
+                      elif m.issym() or m.islnk():
+                          kind = 'symlinks' if m.issym() else 'hardlinks'
+                          totals[kind] += 1
+                          tgt = posixpath.normpath(posixpath.join(posixpath.dirname(path) if m.issym() else '', m.linkname))
+                          if m.linkname.startswith('/') or tgt == '..' or tgt.startswith('../'):
+                              raise ValueError('Archive link escapes root')
+                      else:
+                          raise ValueError('Unexpected special archive member')
+              if not any(p.endswith('/CMakeLists.txt') or p == 'CMakeLists.txt' for p in seen):
+                  raise ValueError('Missing libxml2 CMake source')
+              fields = ' '.join(f'{k}={totals[k]}' for k in ('members','files','dirs','symlinks','hardlinks'))
+              print(f'stage=hosted-native-libxml2-measured sha256={h.hexdigest()} generation={generation} compressed_bytes={count} expanded_bytes={expanded} largest={largest} {fields}', flush=True)
+          PY
+
+  inventory-ncursesw:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Resolve exact ARM64 ncursesw CIPD package and measure ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d "${RUNNER_TEMP:?}/chromium-native-ncurses.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir "$work/home"
+          export HOME="$work/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+          depot=f16280dcfa3b87960a46ddd57f019f0f6a66c683
+          bounded() {
+            timeout --kill-after=4s 75s python3 -I -B -c 'import os,resource,sys; n=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_FSIZE,(n,n)); os.execvp(sys.argv[2],sys.argv[2:])' "$@"
+          }
+          git init -q --bare --template= "$work/depot.git"
+          bounded 33554432 git -C "$work/depot.git" -c http.followRedirects=false -c fetch.unpackLimit=1 -c gc.auto=0 fetch --depth=1 --no-tags https://chromium.googlesource.com/chromium/tools/depot_tools.git "$depot"
+          test "$(git -C "$work/depot.git" rev-parse --verify 'FETCH_HEAD^{commit}')" = "$depot"
+          bootver=$(git -C "$work/depot.git" show "$depot:cipd_client_version")
+          [[ "$bootver" =~ ^git_revision:[0-9a-f]{40}$ ]]
+          bootsha=$(git -C "$work/depot.git" show "$depot:cipd_client_version.digests" | awk '$1=="linux-amd64" && $2=="sha256" {print $3}')
+          [[ "$bootsha" =~ ^[0-9a-f]{64}$ ]]
+          bounded 33554432 curl --fail --silent --show-error --location --max-redirs 4 --proto '=https' --proto-redir '=https' --get --data-urlencode "platform=linux-amd64" --data-urlencode "version=$bootver" -o "$work/cipd" https://chrome-infra-packages.appspot.com/client
+          printf '%s  %s\n' "$bootsha" "$work/cipd" | sha256sum -c -
+          chmod 0700 "$work/cipd"
+          bounded 67108864 "$work/cipd" pkg-fetch infra/3pp/static_libs/ncursesw/linux-arm64 -version 'version:2@6.0.chromium.1' -out "$work/package.zip" -json-output "$work/pin.json"
+          python3 -I -B - "$work" <<'PY'
+          import hashlib, json, re, stat, sys, zipfile
+          from pathlib import Path, PurePosixPath
+          work = Path(sys.argv[1])
+          package = work / 'package.zip'
+          pin = json.loads((work / 'pin.json').read_text())['result']
+          if pin['package'] != 'infra/3pp/static_libs/ncursesw/linux-arm64' or not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', pin['instance_id']):
+              raise ValueError('Unexpected CIPD receipt')
+          names = set()
+          tree_bytes = largest = files = dirs = links = 0
+          with zipfile.ZipFile(package) as arc:
+              entries = arc.infolist()
+              if not 0 < len(entries) <= 50000:
+                  raise ValueError('Unexpected entry count')
+              for f in entries:
+                  p = PurePosixPath(f.filename)
+                  mode = f.external_attr >> 16
+                  if not f.filename or len(f.filename) > 1024 or p.is_absolute() or '..' in p.parts or str(p) in names:
+                      raise ValueError('Unsafe or duplicate archive path')
+                  names.add(str(p))
+                  if f.file_size < 0 or f.file_size > 64 * 1024**2:
+                      raise ValueError('Entry size outside bound')
+                  if f.is_dir():
+                      dirs += 1
+                  elif stat.S_ISLNK(mode):
+                      links += 1
+                  elif not stat.S_IFMT(mode) or stat.S_ISREG(mode):
+                      files += 1
+                  else:
+                      raise ValueError('Unexpected ZIP member type')
+                  tree_bytes += f.file_size
+                  largest = max(largest, f.file_size)
+                  if tree_bytes > 256 * 1024**2:
+                      raise ValueError('Expansion budget exceeded')
+              static = sorted(n for n in names if n.startswith('lib/') and n.endswith('.a'))
+              if not static or not any(n.startswith('include/') for n in names):
+                  raise ValueError('Missing native static library/header')
+              for name in static:
+                  with arc.open(name) as f:
+                      magic = f.read(8)
+                      if magic != b'!<arch>\n':
+                          raise ValueError('Static library archive type differs')
+                      h = hashlib.sha256(magic)
+                      for block in iter(lambda: f.read(262144), b''):
+                          h.update(block)
+                  print(f'stage=hosted-native-ncurses-library name={name} sha256={h.hexdigest()}', flush=True)
+          with package.open('rb') as f:
+              digest = hashlib.file_digest(f, 'sha256').hexdigest()
+          print(f"stage=hosted-native-ncurses-measured instance={pin['instance_id']} sha256={digest} compressed_bytes={package.stat().st_size} expanded_bytes={tree_bytes} largest={largest} entries={len(entries)} files={files} dirs={dirs} symlinks={links}", flush=True)
+          PY
