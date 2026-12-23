@@ -18,6 +18,8 @@ on:
           - core-small
           - ots-diagnostic
           - ots-medium
+          - staged-ots
+          - staged-expat
 
 permissions:
   contents: read
@@ -65,13 +67,21 @@ jobs:
           export DEPOT_TOOLS_METRICS=0 DEPOT_TOOLS_COLLECT_METRICS=0
           boot=$(cat /proc/sys/kernel/random/boot_id)
           printf '%s boot=%s stage=dependency-recovery-preflight\n' "$(date -u +%FT%TZ)" "$boot"
+          work_budget=105
+          if [[ "$DEPENDENCY_BATCH" == staged-* ]]; then
+            test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+            python3 -I -B -c 'import os,sys; assert all((s:=os.statvfs(d)).f_bavail*s.f_frsize >= 512*1024**2 for d in ("/dev/shm", sys.argv[1]))' "$root"
+            work_budget=155
+          fi
           rc=0
-          timeout --kill-after=5s 105s nice -n 19 ionice -c3 python3 -I -B - "$root" <<'PY' || rc=$?
+          timeout --kill-after=5s "${work_budget}s" nice -n 19 ionice -c3 python3 -I -B - "$root" <<'PY' || rc=$?
+          from contextlib import ExitStack
           import json
           import os
           from pathlib import Path, PurePosixPath
           import re
           import resource
+          import shutil
           import stat
           import subprocess
           import sys
@@ -90,6 +100,8 @@ jobs:
               "core-small": ("src/third_party/farmhash/src", "src/third_party/readability/src"),
               "ots-diagnostic": ("src/third_party/ots/src",),
               "ots-medium": ("src/third_party/ots/src",),
+              "staged-ots": ("src/third_party/ots/src",),
+              "staged-expat": ("src/third_party/expat/src",),
               "graphics-small": ("src/third_party/libva-fake-driver/src",
                                  "src/third_party/wayland-protocols/src",
                                  "src/third_party/ots/src"),
@@ -98,6 +110,17 @@ jobs:
           if batch_name not in batches:
               raise SystemExit("Unknown review batch")
           candidates = batches[batch_name]
+          # Hosted run 51224227723 verified the exact pinned full trees.
+          profiles = {
+              "staged-ots": (30, 56172277, 519, 18748872, 90,
+                             "https://chromium.googlesource.com/external/github.com/khaledhosny/ots.git",
+                             "46bea9879127d0ff1c6601b078e2ce98e83fcd33"),
+              "staged-expat": (10, 136209794, 218, 35651895, 146,
+                               "https://chromium.googlesource.com/external/github.com/libexpat/libexpat.git",
+                               "a851869e111c06fbcdc89edf639abf5fc2b6deba"),
+          }
+          measured = profiles.get(batch_name)
+          mib = 1024 * 1024
 
           def pinned_plan():
               tempfile.tempdir = "/dev/shm"
@@ -189,11 +212,41 @@ jobs:
               finally:
                   os.close(fd)
 
-          def low_limits():
-              pack_limit = (16 if batch_name == "ots-medium" else 8) * 1024**2
-              resource.setrlimit(resource.RLIMIT_FSIZE, (pack_limit, pack_limit))
+          def low_limits(limit):
+              resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
               resource.setrlimit(resource.RLIMIT_AS, (512 * 1024**2, 512 * 1024**2))
 
+
+          def paced_copy(source, destination, limit):
+              # The only traversal is the private, newly fetched dependency in tmpfs.
+              for dirname, dirs, files in os.walk(source, followlinks=False):
+                  for name in dirs + files:
+                      path = Path(dirname) / name
+                      if path.is_symlink():
+                          link = os.readlink(path)
+                          if os.path.isabs(link) or not Path(os.path.normpath(path.parent / link)).is_relative_to(source):
+                              raise ValueError("staged symlink would escape the dependency")
+                      elif not path.is_file() and not path.is_dir():
+                          raise ValueError("unexpected staged file type")
+              total = 0
+              start = time.monotonic()
+              def copy_one(origin, dest):
+                  nonlocal total
+                  with open(origin, "rb", buffering=0) as src, open(dest, "xb", buffering=0) as out:
+                      mode = os.fstat(src.fileno()).st_mode
+                      if not stat.S_ISREG(mode):
+                          raise ValueError("nonregular file in paced copy")
+                      for block in iter(lambda: src.read(256 * 1024), b""):
+                          if total + len(block) > limit:
+                              raise ValueError("staged SD copy exceeds measured budget")
+                          time.sleep(max(0, (total + len(block)) / (3 * mib) - (time.monotonic() - start)))
+                          if out.write(block) != len(block):
+                              raise IOError("short staging write")
+                          total += len(block)
+                  shutil.copystat(origin, dest, follow_symlinks=False)
+                  return dest
+              shutil.copytree(source, destination, symlinks=True, copy_function=copy_one)
+              return total
 
           def restore(name, remote, pin):
               parts = name.split("/")
@@ -228,30 +281,34 @@ jobs:
                       os.close(fd)
                   original = checked_empty(parent, target)
                   print(f"stage=dependency-placeholder-empty path={name}", flush=True)
-                  with tempfile.TemporaryDirectory(dir=root, prefix=".small-dependency-recover.") as td:
-                      td = Path(td)
+                  with ExitStack() as stack:
+                      sd = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".dependency-recover.")))
+                      td = (Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/dev/shm", prefix="chromium-dependency.")))
+                            if measured else sd)
                       staging = td / "ready"
                       staging.mkdir()
                       env = {"PATH": os.environ["PATH"], "HOME": str(td), "LC_ALL": "C",
                              "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
                              "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
-                      def git(*args, timeout=5):
+                      pack_limit = (measured[0] if measured else (16 if batch_name == "ots-medium" else 8)) * mib
+                      checkout_limit = measured[3] + mib if measured else pack_limit
+                      def git(*args, timeout=5, directory=None, write_limit=None):
                           return subprocess.run(
-                              ["git", "-C", str(staging), "-c", "gc.auto=0", "-c", "core.hooksPath=/dev/null",
+                              ["git", "-C", str(directory or staging), "-c", "gc.auto=0", "-c", "core.hooksPath=/dev/null",
                                "-c", "http.followRedirects=false", "-c", "fetch.unpackLimit=1",
                        "-c", "pack.threads=1",
                                "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=15", *args],
                               env=env, check=True, text=True, stdout=subprocess.PIPE,
-                              timeout=timeout, preexec_fn=low_limits,
+                              timeout=timeout, preexec_fn=lambda: low_limits(write_limit or checkout_limit),
                           ).stdout.strip()
                       git("init", "-q", "--template=")
                       git("remote", "add", "origin", remote)
                       print(f"stage=dependency-fetch-start pin={pin}", flush=True)
                       trace = td / "fetch-trace.json"
-                      if batch_name in {"ots-diagnostic", "ots-medium"}:
+                      if measured or batch_name in {"ots-diagnostic", "ots-medium"}:
                           env["GIT_TRACE2_EVENT"] = str(trace)
                       try:
-                          git("fetch", "--progress", "--no-tags", "--depth=1", "origin", pin, timeout=30)
+                          git("fetch", "--progress", "--no-tags", "--depth=1", "origin", pin, timeout=40 if measured else 30, write_limit=pack_limit)
                       finally:
                           env.pop("GIT_TRACE2_EVENT", None)
                           if trace.is_file() and trace.stat().st_size <= 262144:
@@ -275,6 +332,7 @@ jobs:
                       manifest = git("ls-tree", "-r", "-l", "-z", pin)
                       payload_bytes = 0
                       file_count = 0
+                      largest = 0
                       for rec in manifest.split("\x00"):
                           if not rec:
                               continue
@@ -287,14 +345,26 @@ jobs:
                           if kind != "blob" or not size.isdecimal():
                               raise ValueError("unexpected staged tree entry")
                           payload_bytes += int(size)
+                          largest = max(largest, int(size))
                           file_count += 1
-                          if payload_bytes > 24 * 1024**2 or file_count > 10000:
+                          if payload_bytes > (measured[1] if measured else 24 * mib) or file_count > 10000:
                               raise ValueError("staged tree exceeds this recovery batch budget")
                       print(f"stage=dependency-tree-size path={name} bytes={payload_bytes} files={file_count}", flush=True)
-                      git("checkout", "-q", "--detach", pin)
+                      if measured and (payload_bytes, file_count, largest) != measured[1:4]:
+                          raise ValueError("Fetched tree differs from hosted size receipt")
+                      git("checkout", "-q", "--detach", pin, timeout=20 if measured else 5)
                       if git("rev-parse", "--verify", "HEAD") != pin or git("status", "--porcelain", "--untracked-files=no"):
                           raise SystemExit("Staged dependency checkout did not verify clean")
                       print("stage=dependency-staged-and-verified", flush=True)
+                      if measured:
+                          on_sd = sd / "ready"
+                          print(f"stage=dependency-paced-copy-start path={name} rate_mib=3", flush=True)
+                          copied = paced_copy(staging, on_sd, measured[4] * mib)
+                          if (git("rev-parse", "--verify", "HEAD", directory=on_sd) != pin
+                                  or git("status", "--porcelain", "--untracked-files=no", directory=on_sd, timeout=25)):
+                              raise ValueError("SD staging HEAD or tracked contents failed validation")
+                          staging = on_sd
+                          print(f"stage=dependency-paced-copy-verified path={name} bytes={copied}", flush=True)
                       fresh = checked_empty(parent, target)
                       if (original.st_dev, original.st_ino) != (fresh.st_dev, fresh.st_ino):
                           raise SystemExit("Dependency placeholder changed; no replacement")
@@ -335,6 +405,8 @@ jobs:
                   continue
               try:
                   remote, pin = plan[name]
+                  if measured and (remote, pin) != measured[5:]:
+                      raise ValueError("Pinned remote or revision differs from hosted size receipt")
                   if not remote.startswith(prefix) or not re.fullmatch(r"[a-zA-Z0-9_./+-]+", remote[len(prefix):]):
                       raise ValueError("remote is not an approved Chromium mirror")
                   path = name.removeprefix("src/")
