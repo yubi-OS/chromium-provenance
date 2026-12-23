@@ -1,0 +1,114 @@
+name: Chromium hosted native archive sizing
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: chromium-hosted-native-archive-sizing
+  cancel-in-progress: false
+
+jobs:
+  inventory:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - name: native-arm64-host-sysroot
+            url: 'https://storage.googleapis.com/download/storage/v1/b/chrome-linux-sysroot/o/308e23faba3174bd01accfe358467b8a40fad4db4c49ef629da30219f65a275f?alt=media'
+            sha256: 308e23faba3174bd01accfe358467b8a40fad4db4c49ef629da30219f65a275f
+          - name: rust-beta-rustc
+            url: 'https://static.rust-lang.org/dist/2026-09-29/rustc-beta-aarch64-unknown-linux-gnu.tar.xz'
+            sha256: ecc23a873a11fcbe2b81e47763204f93a1f91e551c0fa8766262ffa2cc3d0538
+          - name: rust-beta-std
+            url: 'https://static.rust-lang.org/dist/2026-09-29/rust-std-beta-aarch64-unknown-linux-gnu.tar.xz'
+            sha256: e991bfc2818af00b53cfac0535d094135712339b8f1289186a6d0f8d209ff351
+          - name: rust-beta-cargo
+            url: 'https://static.rust-lang.org/dist/2026-09-29/cargo-beta-aarch64-unknown-linux-gnu.tar.xz'
+            sha256: 69eae56c755c9d90a1e35d38e22d43b46e204913d237c5c2ea9001906a273db5
+          - name: rust-vendor-beta-cargo-gz
+            url: 'https://static.rust-lang.org/dist/2026-09-29/cargo-beta-aarch64-unknown-linux-gnu.tar.gz'
+            sha256: 173043d8b96bbd8149de521da3271123895af497379a278a87039cef644f5245
+    steps:
+      - name: Hash and inventory exact compressed archive without extraction
+        env:
+          ARCHIVE_NAME: ${{ matrix.name }}
+          ARCHIVE_URL: ${{ matrix.url }}
+          ARCHIVE_SHA256: ${{ matrix.sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          timeout --kill-after=5s 420s python3 -I -B - <<'PY'
+          import hashlib, os, posixpath, re, tarfile, tempfile, urllib.parse, urllib.request
+          from collections import Counter
+          name, url, expected = (os.environ[k] for k in ("ARCHIVE_NAME", "ARCHIVE_URL", "ARCHIVE_SHA256"))
+          parsed = urllib.parse.urlsplit(url)
+          if (
+              parsed.scheme != "https" or parsed.hostname not in {"storage.googleapis.com", "static.rust-lang.org"}
+              or not re.fullmatch(r"[0-9a-f]{64}", expected)
+          ):
+              raise ValueError("Archive origin or digest is outside fixed scope")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise ValueError("Redirect refused for the pinned public archive")
+          cap = 384 * 1024**2
+          max_tree = 2 * 1024**3
+          with tempfile.TemporaryFile(dir=os.environ["RUNNER_TEMP"]) as f:
+              actual = 0
+              digest = hashlib.sha256()
+              opener = urllib.request.build_opener(NoRedirect)
+              with opener.open(url, timeout=30) as response:
+                  length = int(response.headers.get("Content-Length", "-1"))
+                  generation = response.headers.get("x-goog-generation", "none")
+                  if response.status != 200 or not 0 < length <= cap:
+                      raise ValueError("Hosted archive length/status outside budget")
+                  for block in iter(lambda: response.read(262144), b""):
+                      actual += len(block)
+                      if actual > length:
+                          raise ValueError("Compressed length exceeded")
+                      digest.update(block)
+                      f.write(block)
+              if actual != length or digest.hexdigest() != expected:
+                  raise ValueError("Pinned archive checksum/length mismatch")
+              f.seek(0)
+              names = set()
+              counters = Counter()
+              total = largest = 0
+              with tarfile.open(fileobj=f, mode="r|*") as stream:
+                  for m in stream:
+                      counters["members"] += 1
+                      if counters["members"] > 160000 or m.size < 0:
+                          raise ValueError("Archive inventory guard exceeded")
+                      path = posixpath.normpath(m.name)
+                      if len(m.name) > 1024 or not m.name or m.name.startswith("/") or ".." in m.name.split("/"):
+                          counters["unsafe_names"] += 1
+                      if path in names:
+                          counters["duplicate_names"] += 1
+                      names.add(path)
+                      if m.isfile():
+                          counters["files"] += 1
+                          total += m.size
+                          largest = max(largest, m.size)
+                          if total > max_tree:
+                              raise ValueError("Uncompressed byte budget exceeded")
+                      elif m.isdir():
+                          counters["dirs"] += 1
+                      elif m.issym() or m.islnk():
+                          kind = "symlink" if m.issym() else "hardlink"
+                          counters[kind] += 1
+                          target = posixpath.normpath(posixpath.join(posixpath.dirname(path) if m.issym() else "", m.linkname))
+                          if m.linkname.startswith("/"):
+                              counters[kind + "_absolute"] += 1
+                          elif target == ".." or target.startswith("../"):
+                              counters[kind + "_exits"] += 1
+                      else:
+                          counters["special"] += 1
+              fields = " ".join(f"{k}={counters[k]}" for k in ("members","files","dirs","symlink","hardlink","symlink_absolute","symlink_exits","hardlink_absolute","hardlink_exits","unsafe_names","duplicate_names","special"))
+              print(f"stage=hosted-native-archive-verified name={name} sha256={expected} generation={generation} compressed_bytes={actual} expanded_file_bytes={total} largest_file_bytes={largest} {fields}")
+          PY
