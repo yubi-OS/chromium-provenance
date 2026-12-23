@@ -107,6 +107,9 @@ def set_profile(name):
         RELPATH, SLUG = "third_party/swiftshader", name
         PACK_LIMIT, META_LIMIT, SPLIT_FINAL = 112 * MIB, 128 * MIB, True
         OVERSIZED = (("tests/regres/testlists/vk-master-NOT_SUPPORTED.txt", "016379ae03701d582062c214b6211801732e5efe", "100644", 337897177),)
+        # The oversized object remains one range per dispatch. Ordinary
+        # groups use the same proven three-group/3 MiB/s cap as JetStream.
+        GROUPS_PER_JOB = 3
         return
     if name == "angle-vk-gl-cts":
         PIN = "dc51d716a70671743b3d339ca283cc66d0e33ec4"
