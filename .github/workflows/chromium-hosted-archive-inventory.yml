@@ -19,24 +19,18 @@ jobs:
       max-parallel: 2
       matrix:
         include:
-          - name: bullseye-arm64-sysroot
-            bucket: chrome-linux-sysroot
-            object: 278c36fe3a785d7f89fbe3f46956899a3bd49fe665f68dc667d6f626a951fcd6
-            sha256: 278c36fe3a785d7f89fbe3f46956899a3bd49fe665f68dc667d6f626a951fcd6
-            bytes: 18015920
-            generation: '1792192630237696'
-          - name: bullseye-amd64-sysroot
-            bucket: chrome-linux-sysroot
-            object: f851add76bdae472fb6c94b4f920bc4a132d85ac607951391297f636af7e934e
-            sha256: f851add76bdae472fb6c94b4f920bc4a132d85ac607951391297f636af7e934e
-            bytes: 19314716
-            generation: '1792192152972543'
-          - name: devtools-node-modules
-            bucket: chromium-nodejs
-            object: devtools-frontend/c67f72622077f8d20a0d641e63f95772120577b846ace3e3d434db9f13188350
-            sha256: c67f72622077f8d20a0d641e63f95772120577b846ace3e3d434db9f13188350
-            bytes: 25471299
-            generation: '1792758257766269'
+          - name: clang-linux-official
+            bucket: chromium-browser-clang
+            object: Linux_x64/clang-llvmorg-24-init-17044-gc3223914-1.tar.xz
+            sha256: 4312432fd57f94766b62264161ec4afabeaca066fc812cf038efa88c154ef4da
+            bytes: 58862184
+            generation: '1793384402930380'
+          - name: clang-linux-runtimes
+            bucket: chromium-browser-clang
+            object: Linux_x64/clang-linux-runtime-library-llvmorg-24-init-17044-gc3223914-1.tar.xz
+            sha256: 8f8f87d059257ec0269a01d9d47426c87144d2a0fea0647ce9943788a2af0f90
+            bytes: 3143420
+            generation: '1793384414073093'
     steps:
       - name: Validate public immutable GCS object and count archive contents without extraction
         shell: bash
@@ -85,6 +79,16 @@ jobs:
                   if name.endswith("typescript/package.json") and m.isfile():
                       node_sentinel = True
                   if m.isfile():
+                      if name == "lib/clang/24/share/cfi_ignorelist.txt":
+                          counts["cfi_ignorelist"] += 1
+                      if name.startswith("lib/clang/24/lib/aarch64-unknown-linux-gnu/"):
+                          counts["arm64_runtime_files"] += 1
+                          counts["arm64_runtime_bytes"] += m.size
+                          if "/libclang_rt.builtins" in name:
+                              counts["arm64_builtins"] += 1
+                      if name.startswith("lib/clang/24/lib/x86_64-unknown-linux-gnu/"):
+                          counts["amd64_runtime_files"] += 1
+                          counts["amd64_runtime_bytes"] += m.size
                       counts["files"] += 1
                       expanded += m.size
                       largest = max(largest, m.size)
@@ -108,10 +112,10 @@ jobs:
           name, bucket, obj, expected, generation = (os.environ[k] for k in (
               "ARCHIVE_NAME", "BUCKET", "OBJECT", "SHA256", "GENERATION"))
           size = int(os.environ["BYTES"])
-          if (bucket not in {"chrome-linux-sysroot", "chromium-nodejs"} or
+          if (bucket not in {"chromium-browser-clang"} or
                   not re.fullmatch(r"[A-Za-z0-9._/-]{1,200}", obj) or
                   not re.fullmatch(r"[0-9a-f]{64}", expected) or
-                  not re.fullmatch(r"[0-9]{16}", generation) or not 0 < size <= 32 * 1024**2):
+                  not re.fullmatch(r"[0-9]{16}", generation) or not 0 < size <= 64 * 1024**2):
               raise ValueError("Object scope rejected")
           url = ("https://storage.googleapis.com/download/storage/v1/b/" + bucket
                  + "/o/" + urllib.parse.quote(obj, safe="")
@@ -140,7 +144,8 @@ jobs:
               fields = " ".join(f"{k}={counts[k]}" for k in (
                   "members", "files", "dirs", "symlink", "hardlink", "symlink_absolute",
                   "symlink_exits", "hardlink_absolute", "hardlink_exits", "unsafe_names",
-                  "duplicate_names", "special"))
+                  "duplicate_names", "special", "cfi_ignorelist", "arm64_runtime_files",
+                  "arm64_runtime_bytes", "arm64_builtins", "amd64_runtime_files", "amd64_runtime_bytes"))
               print(f"stage=hosted-archive-verified name={name} generation={generation} sha256={expected} "
                     f"compressed_bytes={actual} expanded_file_bytes={expanded} max_file_bytes={largest} "
                     f"typescript_sentinel={int(sentinel)} {fields}", flush=True)
