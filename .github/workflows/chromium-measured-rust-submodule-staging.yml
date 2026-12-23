@@ -7,7 +7,7 @@ on:
         description: 'One exact Rust child of the staged unpatched base'
         required: true
         type: choice
-        options: [rust-library-backtrace, rust-src-doc-book, rust-src-doc-edition-guide, rust-src-doc-embedded-book, rust-src-doc-nomicon, rust-src-doc-reference, rust-src-doc-rust-by-example, rust-src-gcc, rust-src-llvm-project, rust-src-tools-cargo, rust-src-tools-enzyme, rust-src-tools-rustc-perf, rust-src-tpde]
+        options: [rust-library-backtrace, rust-src-doc-book, rust-src-doc-edition-guide, rust-src-doc-embedded-book, rust-src-doc-nomicon, rust-src-doc-reference, rust-src-doc-rust-by-example, rust-src-gcc, rust-src-llvm-project, rust-src-tools-cargo, rust-src-tools-enzyme, rust-src-tools-rustc-perf, rust-src-tpde, rust-tpde-small-five, rust-tpde-args, rust-tpde-disarm, rust-tpde-doxygen-awesome-css, rust-tpde-fadec, rust-tpde-spdlog]
 
 permissions:
   contents: read
@@ -42,6 +42,7 @@ jobs:
           root=$(realpath -e -- /mnt/extended/chromium-build)
           test "$root" = /srv/chromium-ci/chromium-build
           src="$root/src"
+          profiles=("$PROFILE")
           case "$PROFILE" in
             rust-library-backtrace) target="$src/third_party/rust-src/library/backtrace";;
             rust-src-doc-book) target="$src/third_party/rust-src/src/doc/book";;
@@ -56,6 +57,12 @@ jobs:
             rust-src-tools-enzyme) target="$src/third_party/rust-src/src/tools/enzyme";;
             rust-src-tools-rustc-perf) target="$src/third_party/rust-src/src/tools/rustc-perf";;
             rust-src-tpde) target="$src/third_party/rust-src/src/tpde";;
+            rust-tpde-args) target="$src/third_party/rust-src/src/tpde/deps/args";;
+            rust-tpde-disarm) target="$src/third_party/rust-src/src/tpde/deps/disarm";;
+            rust-tpde-doxygen-awesome-css) target="$src/third_party/rust-src/src/tpde/deps/doxygen-awesome-css";;
+            rust-tpde-fadec) target="$src/third_party/rust-src/src/tpde/deps/fadec";;
+            rust-tpde-spdlog) target="$src/third_party/rust-src/src/tpde/deps/spdlog";;
+            rust-tpde-small-five) target="$src/third_party/rust-src/src/tpde/deps"; profiles=(rust-tpde-args rust-tpde-disarm rust-tpde-doxygen-awesome-css rust-tpde-fadec rust-tpde-spdlog);;
             *) exit 2;;
           esac
           test "$(realpath -m -- "$target")" = "$target"
@@ -68,7 +75,9 @@ jobs:
           python3 -I -B -c 'import shutil,sys; assert all(shutil.disk_usage(p).free >= 4*1024**3 for p in sys.argv[1:])' /dev/shm "$root"
           boot=$(cat /proc/sys/kernel/random/boot_id)
           printf '%s boot=%s stage=rust-submodule-preflight\n' "$(date -u +%FT%TZ)" "$boot"
-          timeout --kill-after=10s 420s nice -n 19 ionice -c3 python3 -I -B scripts/ci/stage_large_dawn.py "$root" "$boot" "$PROFILE"
+          for profile in "${profiles[@]}"; do
+            timeout --kill-after=10s 420s nice -n 19 ionice -c3 python3 -I -B scripts/ci/stage_large_dawn.py "$root" "$boot" "$profile"
+          done
           test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
           test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
           printf '%s boot=%s stage=rust-submodule-postflight\n' "$(date -u +%FT%TZ)" "$boot"
