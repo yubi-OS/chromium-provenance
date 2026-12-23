@@ -20,6 +20,9 @@ on:
           - ots-medium
           - staged-ots
           - staged-expat
+          - staged-harfbuzz
+          - staged-liblouis
+          - staged-vulkan-headers
 
 permissions:
   contents: read
@@ -92,6 +95,9 @@ jobs:
           mount_dev = root.stat().st_dev
           base_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOATIME
           batches = {
+              "staged-harfbuzz": ("src/third_party/harfbuzz/src",),
+              "staged-liblouis": ("src/third_party/liblouis/src",),
+              "staged-vulkan-headers": ("src/third_party/vulkan-headers/src",),
               "inventory-small-b": ["src/third_party/fxdiv/src","src/third_party/fp16/src","src/third_party/pthreadpool/src","src/third_party/ruy/src","src/third_party/neon_2_sse/src","src/third_party/cpuinfo/src","src/third_party/fast_float/src","src/third_party/dragonbox/src","src/third_party/safeint/src","src/third_party/smhasher/src","src/third_party/snappy/src","src/third_party/jsoncpp/source"],
               "inventory-small-c": ["src/third_party/dav1d/libdav1d","src/third_party/flac","src/third_party/libwebm/source","src/third_party/libyuv","src/third_party/libjpeg_turbo","src/third_party/libwebp/src","src/third_party/expat/src","src/third_party/re2/src","src/third_party/googletest/src","src/third_party/google_benchmark/src","src/third_party/libprotobuf-mutator/src","src/third_party/leveldatabase/src"],
               "inventory-small-d": ["src/third_party/minigbm/src","src/third_party/libdrm/src","src/third_party/wayland/src","src/third_party/wayland-protocols/kde/src","src/third_party/pipewire/src","src/third_party/weston/src","src/third_party/libpfm4/src","src/third_party/fontconfig/src","src/third_party/freetype/src","src/third_party/harfbuzz/src","src/third_party/liblouis/src"],
@@ -110,8 +116,11 @@ jobs:
           if batch_name not in batches:
               raise SystemExit("Unknown review batch")
           candidates = batches[batch_name]
-          # Hosted run 51224227723 verified the exact pinned full trees.
+          # Hosted runs 51224227723 and 51226005609 verified the exact pinned full trees.
           profiles = {
+              "staged-harfbuzz": (34, 105621983, 4054, 4133100, 134, "https://chromium.googlesource.com/external/github.com/harfbuzz/harfbuzz.git", "316e8022228475d7cf35c2b08f6acd5ebf93da57"),
+              "staged-liblouis": (14, 81498177, 1000, 11975333, 94, "https://chromium.googlesource.com/external/liblouis-github.git", "9700847afb92cb35969bdfcbbfbbb74b9c7b3376"),
+              "staged-vulkan-headers": (5, 42654826, 89, 15659945, 48, "https://chromium.googlesource.com/external/github.com/KhronosGroup/Vulkan-Headers", "88487f687f3100ebe1d3559a8a34d971ee85b977"),
               "staged-ots": (30, 56172277, 519, 18748872, 90,
                              "https://chromium.googlesource.com/external/github.com/khaledhosny/ots.git",
                              "46bea9879127d0ff1c6601b078e2ce98e83fcd33"),
