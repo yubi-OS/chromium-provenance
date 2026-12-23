@@ -1,0 +1,234 @@
+name: Chromium pinned host-tool staging
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: chromium-high-mem
+  cancel-in-progress: false
+
+jobs:
+  stage-pinned-tools:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 8
+    steps:
+      - name: Materialize GN, gperf, Node and patched TypeScript without replacing any unknown file
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+        run: |
+          set -euo pipefail
+          test "$ACTUAL_RUNNER" = ubuntu
+          root=$(realpath -e -- /mnt/extended/chromium-build)
+          test "$root" = /srv/chromium-ci/chromium-build
+          src="$root/src"
+          test "$(realpath -e -- "$src")" = "$src"
+          test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$src")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+          test "$(git -C "$src" rev-parse --verify HEAD)" = 320e043c27115e490236803d38a3bac84239eff5
+          test "$(git hash-object --no-filters -- "$src/DEPS")" = 28fd564cb21d0747a8b448ce59fb72045f32912d
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          boot=$(cat /proc/sys/kernel/random/boot_id)
+          test "$(realpath -e -- "$root/depot_tools")" = "$root/depot_tools"
+          depot=f16280dcfa3b87960a46ddd57f019f0f6a66c683
+          test "$(git -C "$root/depot_tools" rev-parse --verify HEAD)" = "$depot"
+          bootver=$(git -C "$root/depot_tools" show "$depot:cipd_client_version")
+          [[ "$bootver" =~ ^git_revision:[0-9a-f]{40}$ ]]
+          bootsha=$(git -C "$root/depot_tools" show "$depot:cipd_client_version.digests" | awk '$1=="linux-arm64" && $2=="sha256" {print $3}')
+          [[ "$bootsha" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s boot=%s stage=pinned-host-tools-preflight\n' "$(date -u +%FT%TZ)" "$boot"
+          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+          python3 -I -B -c 'import shutil,sys; assert all(shutil.disk_usage(p).free >= 512*1024**2 for p in sys.argv[1:])' /dev/shm "$src"
+          work=$(mktemp -d /dev/shm/chromium-cipd-stage.XXXXXXXX)
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir "$work/home"
+          export HOME="$work/home"
+          bounded() {
+            timeout --kill-after=4s 50s nice -n 19 ionice -c3 python3 -I -B -c 'import os,resource,sys; n=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_FSIZE,(n,n)); os.execvp(sys.argv[2],sys.argv[2:])' "$@"
+          }
+          bounded 33554432 curl --fail --silent --show-error --location --max-redirs 4 --proto '=https' --proto-redir '=https' --get --data-urlencode "platform=linux-arm64" --data-urlencode "version=$bootver" -o "$work/cipd" https://chrome-infra-packages.appspot.com/client
+          printf '%s  %s\n' "$bootsha" "$work/cipd" | sha256sum -c -
+          chmod 0700 "$work/cipd"
+          while read -r name package instance sha bytes; do
+            bounded "$bytes" "$work/cipd" pkg-fetch "$package" -version "$instance" -out "$work/$name.zip" -json-output "$work/$name.json"
+            test "$(stat -c %s -- "$work/$name.zip")" = "$bytes"
+            printf '%s  %s\n' "$sha" "$work/$name.zip" | sha256sum -c -
+            python3 -I -B -c 'import json,sys; d=json.load(open(sys.argv[1]))["result"]; assert d["package"]==sys.argv[2] and d["instance_id"]==sys.argv[3]' "$work/$name.json" "$package" "$instance"
+            printf 'stage=pinned-host-archive name=%s instance=%s bytes=%s\n' "$name" "$instance" "$bytes"
+          done <<'PINS'
+              gn-arm64 gn/gn/linux-arm64 Ak2j7Nr90sM9XIWqBsxrAOLcnXYQse37V-w4dDh1kGQC 024da3ecdafdd2c33d5c85aa06cc6b00e2dc9d7610b1edfb57ec387438759064 3615211
+              chromium-typescript chromium/third_party/typescript/linux-amd64 hIyBmNWGJz0M1vIcZtUlEMJ73s0DlU2azFoMlYlKCnEC 848c8198d586273d0cd6f21c66d52510c27bdecd03954d9acc5a0c95894a0a71 10101448
+              gperf-arm64 infra/3pp/tools/gperf/linux-arm64 3xNqjQnGk8jxyJgXcf903EJ-PNKgrF94PJq1J9L3iwcC df136a8d09c693c8f1c8981771ff74dc427e3cd2a0ac5f783c9ab527d2f78b07 263726
+          PINS
+          bounded 33554432 curl --fail --silent --show-error --proto '=https' -o "$work/tsc-arm64.tgz" 'https://registry.npmjs.org/@typescript/typescript-linux-arm64/-/typescript-linux-arm64-7.0.2.tgz'
+          timeout --kill-after=5s 120s nice -n 19 ionice -c3 python3 -I -B - "$src" "$work" "$boot" <<'PY'
+          import base64
+          import ctypes
+          import hashlib
+          import os
+          import shutil
+          import stat
+          import sys
+          import tarfile
+          import tempfile
+          import time
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          MIB = 1024 * 1024
+          src, work, boot = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+          device = src.stat().st_dev
+          sent = 0
+          started = time.monotonic()
+
+          def healthy():
+              if (Path("/proc/sys/kernel/random/boot_id").read_text().strip() != boot
+                      or Path("/sys/fs/ext4/mmcblk0p1/errors_count").read_text().strip() != "0"):
+                  raise ValueError("Runner health changed")
+
+          def arm64(path):
+              if not path.is_file():
+                  raise ValueError(f"Missing reviewed executable: {path.name}")
+              with path.open("rb") as f:
+                  first = f.read(20)
+              if len(first) != 20 or first[:6] != b"\x7fELF\x02\x01" or int.from_bytes(first[18:20], "little") != 183:
+                  raise ValueError(f"Non-native program: {path.name}")
+
+          def checked_parent(relative, create):
+              directory = src
+              for part in relative.parts:
+                  directory /= part
+                  if create and not os.path.lexists(directory):
+                      directory.mkdir(mode=0o755)
+                  if not os.path.lexists(directory):
+                      continue
+                  q = directory.lstat()
+                  if not stat.S_ISDIR(q.st_mode) or q.st_dev != device or q.st_uid != os.getuid():
+                      raise ValueError("Refusing non-owned, linked or cross-mount tool directory")
+              return directory
+
+          def prepare_target(relative):
+              relative = Path(relative)
+              absolute = checked_parent(relative.parent, False) / relative.name
+              if os.path.lexists(absolute):
+                  raise ValueError(f"Existing tool target preserved: {relative}")
+              return relative
+
+          def move_noreplace(source, destination):
+              libc = ctypes.CDLL(None, use_errno=True)
+              ren = libc.renameat2
+              ren.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+              ren.restype = ctypes.c_int
+              if ren(-100, os.fsencode(source), -100, os.fsencode(destination), 1) != 0:
+                  e = ctypes.get_errno()
+                  raise OSError(e, os.strerror(e), str(destination))
+
+          def paced_file(source, destination):
+              global sent
+              with open(source, "rb") as reader, open(destination, "xb") as writer:
+                  for block in iter(lambda: reader.read(MIB // 4), b""):
+                      if sent + len(block) > 100 * MIB:
+                          raise ValueError("Host-tool aggregate write cap exceeded")
+                      time.sleep(max(0, (sent + len(block)) / (3 * MIB) - (time.monotonic() - started)))
+                      if writer.write(block) != len(block):
+                          raise IOError("Short paced write")
+                      sent += len(block)
+              shutil.copystat(source, destination, follow_symlinks=False)
+              return destination
+
+          def verified_binary(zipname, member, expected, destination):
+              with zipfile.ZipFile(work / zipname) as archive:
+                  info = archive.getinfo(member)
+                  if not 0 < info.file_size < 24 * MIB:
+                      raise ValueError("Executable size outside bounds")
+                  data = archive.read(info)
+              if hashlib.sha256(data).hexdigest() != expected:
+                  raise ValueError("Verified executable checksum mismatch")
+              destination.write_bytes(data)
+              destination.chmod(0o755)
+              arm64(destination)
+
+          def typescript_tree(destination):
+              zip_path = work / "chromium-typescript.zip"
+              seen = set()
+              with zipfile.ZipFile(zip_path) as archive:
+                  entries = archive.infolist()
+                  if len(entries) != 119 or sum(x.file_size for x in entries) != 27957671:
+                      raise ValueError("TypeScript archive structure changed")
+                  for member in entries:
+                      path = PurePosixPath(member.filename)
+                      if path.is_absolute() or ".." in path.parts or len(path.parts) > 12 or not path.parts or str(path) in seen:
+                          raise ValueError("Unsafe or duplicate TypeScript archive entry")
+                      seen.add(str(path))
+                      mode = member.external_attr >> 16
+                      if stat.S_ISLNK(mode) or stat.S_IFMT(mode) not in {0, stat.S_IFREG, stat.S_IFDIR}:
+                          raise ValueError("Unexpected TypeScript package entry type")
+                      location = destination.joinpath(*path.parts)
+                      if member.is_dir():
+                          location.mkdir(parents=True, exist_ok=True)
+                      else:
+                          location.parent.mkdir(parents=True, exist_ok=True)
+                          with archive.open(member) as f, location.open("xb") as out:
+                              shutil.copyfileobj(f, out)
+                          location.chmod(0o755 if mode & 0o111 else 0o644)
+              if not (destination / "lib/lib.dom.d.ts").is_file():
+                  raise ValueError("Patched Chromium declarations missing")
+              npm = work / "tsc-arm64.tgz"
+              with npm.open("rb") as f:
+                  npm_sha = base64.b64encode(hashlib.file_digest(f, "sha512").digest()).decode("ascii")
+              if npm_sha != "Qh4eU4/y3yDjnfjjyPYihMj5/ODIlmt+Bzu17OI+fiSRDW57QmU5SiN63exPRNJPKUzcc1INa1NXdrJ+MqHjUQ==":
+                  raise ValueError("Pinned npm integrity mismatch")
+              old = destination / "lib/tsc"
+              old.rename(destination / "lib/tsc.x64")
+              with tarfile.open(npm, mode="r:*") as archive:
+                  member = archive.getmember("package/lib/tsc")
+                  if not member.isfile() or not 0 < member.size < 48 * MIB:
+                      raise ValueError("Unexpected native TypeScript binary")
+                  with archive.extractfile(member) as f, old.open("xb") as out:
+                      shutil.copyfileobj(f, out)
+              old.chmod(0o755)
+              arm64(old)
+
+          outputs = {
+              "gn": prepare_target("buildtools/linux64/gn"),
+              "gperf": prepare_target("third_party/gperf/cipd/bin/gperf"),
+              "node": prepare_target("third_party/node/linux/node-linux-x64/bin/node"),
+              "tsc": prepare_target("third_party/typescript/linux-amd64/src"),
+              "tsc-arm64": prepare_target("third_party/typescript/linux-arm64/src"),
+          }
+          arm64(Path("/usr/bin/node"))
+          healthy()
+          verified_binary("gn-arm64.zip", "gn", "2b45fe2224e5328c12c148099041e3e3676844dea2f93c3fd68a0f4d0dc9c172", work / "gn")
+          verified_binary("gperf-arm64.zip", "bin/gperf", "e7a6771057a4b66ffd6ab506bf799a4e6692c9e38e5aa586d997e4eaa88bb09a", work / "gperf")
+          typescript_tree(work / "tsc")
+          (work / "tsc-arm64").mkdir()
+          shutil.copytree(work / "tsc/lib", work / "tsc-arm64/lib", ignore=shutil.ignore_patterns("tsc.x64"))
+          for kind, relative in outputs.items():
+              healthy()
+              parent = checked_parent(relative.parent, True)
+              target = parent / relative.name
+              if kind == "node":
+                  target.symlink_to("/usr/bin/node")
+              else:
+                  with tempfile.TemporaryDirectory(dir=parent, prefix=".host-tool-stage-") as scratch:
+                      stage = Path(scratch) / "ready"
+                      if kind.startswith("tsc"):
+                          shutil.copytree(work / kind, stage, copy_function=paced_file)
+                      else:
+                          paced_file(work / kind, stage)
+                      healthy()
+                      move_noreplace(stage, target)
+              arm64(target / "lib/tsc" if kind.startswith("tsc") else target)
+              print(f"stage=pinned-host-tool-verified name={kind} path={relative}", flush=True)
+          healthy()
+          print(f"stage=pinned-host-tools-complete paced_bytes={sent}", flush=True)
+          PY
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          printf '%s boot=%s stage=pinned-host-tools-postflight\n' "$(date -u +%FT%TZ)" "$boot"
