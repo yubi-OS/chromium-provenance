@@ -16,6 +16,10 @@ on:
         description: 'Fetch one small pinned dependency into tmpfs only'
         type: boolean
         default: false
+      probe_gitlinks:
+        description: 'Verify pinned Git submodule commands in a tiny tmpfs fixture, not the live checkout'
+        type: boolean
+        default: false
       parse_root_deps:
         description: 'Parse pinned root DEPS without Git subprocesses or any working-tree/index scan'
         type: boolean
@@ -114,7 +118,7 @@ jobs:
           printf '%s stage=git-fetch-complete pinned=%s boot=%s\n' "$(date -u +%FT%TZ)" "$actual" "$(cat /proc/sys/kernel/random/boot_id)"
 
   startup-diagnostics:
-    if: github.ref == 'refs/heads/main' && (inputs.diagnostics_only || inputs.eval_deps || inputs.parse_root_deps) && !inputs.git_probe && !inputs.git_probe_sd
+    if: github.ref == 'refs/heads/main' && (inputs.diagnostics_only || inputs.eval_deps || inputs.parse_root_deps || inputs.probe_gitlinks) && !inputs.git_probe && !inputs.git_probe_sd
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 3
     steps:
@@ -302,8 +306,120 @@ jobs:
           test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
           printf '%s boot=%s stage=parse-root-verified\n' "$(date -u +%FT%TZ)" "$boot"
 
+      - name: Confirm exact Git submodule operations using tmpfs only
+        if: inputs.probe_gitlinks
+        shell: bash
+        env:
+          DEPOT_PIN: f16280dcfa3b87960a46ddd57f019f0f6a66c683
+          GIT_OPTIONAL_LOCKS: '0'
+        run: |
+          set -euo pipefail
+          root=$(realpath -e -- "$BUILD_ROOT")
+          test "$root" = /srv/chromium-ci/chromium-build
+          test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$root")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          test -d "$root/src" && test ! -L "$root/src"
+          test -d "$root/depot_tools" && test ! -L "$root/depot_tools"
+          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          scm="$root/depot_tools/gclient_scm.py"
+          test -f "$scm" && test ! -L "$scm"
+          test "$(stat -c %s -- "$scm")" -le 262144
+          wanted=$(git -C "$root/depot_tools" rev-parse --verify "$DEPOT_PIN:gclient_scm.py")
+          test "$(git hash-object --no-filters -- "$scm")" = "$wanted"
+          boot=$(cat /proc/sys/kernel/random/boot_id)
+          printf '%s boot=%s scm_blob=%s stage=gitlink-preflight\n' "$(date -u +%FT%TZ)" "$boot" "$wanted"
+          timeout --kill-after=3s 25s nice -n 19 ionice -c3 python3 -I -B - "$root" <<'PY'
+          import ast
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+
+          root = Path(sys.argv[1])
+          source = root / "depot_tools/gclient_scm.py"
+          with source.open("rb") as f:
+              data = f.read(262145)
+          if len(data) > 262144:
+              raise SystemExit("gclient_scm.py exceeds the reviewed read bound")
+          parsed = ast.parse(data, filename=source.name)
+          (cls,) = [n for n in parsed.body if isinstance(n, ast.ClassDef) and n.name == "GitWrapper"]
+          expected = {
+              "GetSubmoduleDiff": ["-c", "core.quotePath=false", "diff", "--no-prefix",
+                                   "--no-ext-diff", "--no-color", "--ignore-submodules=dirty",
+                                   "--submodule=short", "-G", "Subproject commit"],
+              "GetSubmoduleStateFromIndex": ["-c", "core.quotePath=false", "ls-files", "-s", "-v"],
+          }
+          for name, argv in expected.items():
+              (method,) = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name]
+              (capture,) = [
+                  n for n in ast.walk(method)
+                  if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                  and n.func.attr == "_Capture" and isinstance(n.func.value, ast.Name)
+                  and n.func.value.id == "self"
+              ]
+              if (len(capture.args) != 1 or capture.keywords
+                      or ast.literal_eval(capture.args[0]) != argv):
+                  raise SystemExit(f"Pinned {name} argv differs from reviewed fixture")
+              print(f"stage=verified-argv method={name} line={capture.lineno}", flush=True)
+
+          # This stat is the only operation on the live Chromium index; no content read.
+          live_git, live_index = root / "src/.git", root / "src/.git/index"
+          if live_git.is_dir() and not live_git.is_symlink() and live_index.is_file() and not live_index.is_symlink():
+              info = live_index.stat()
+              print(f"stage=live-index-metadata bytes={info.st_size}", flush=True)
+          else:
+              print("stage=live-index-metadata layout=nonstandard", flush=True)
+
+          with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="chromium-gitlink-fixture.") as tmp:
+              fixture = Path(tmp)
+              # Git must not inherit the runner's repository, index, template or config.
+              env = {"PATH": os.environ["PATH"], "HOME": tmp, "LC_ALL": "C",
+                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                     "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+              def git(path, *args):
+                  if not path.resolve().is_relative_to(fixture):
+                      raise RuntimeError("Git sandbox path escape")
+                  return subprocess.run(
+                      ["git", "-C", str(path), "-c", "user.name=Fixture",
+                       "-c", "user.email=fixture@example.invalid", *args],
+                      env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                      timeout=4, check=True,
+                  ).stdout
+              sub = fixture / "nested repo"
+              sub.mkdir()
+              for path in (fixture, sub):
+                  git(path, "init", "-q", "--template=")
+              pins = []
+              for i in range(3):
+                  git(sub, "commit", "-q", "--allow-empty", "-m", str(i))
+                  pins.append(git(sub, "rev-parse", "HEAD").strip())
+              regular = fixture / "ordinary"
+              regular.write_text("before")
+              git(fixture, "add", "ordinary")
+              git(fixture, "update-index", "--add", "--cacheinfo", f"160000,{pins[0]},{sub.name}")
+              git(fixture, "commit", "-qm", "root")
+              git(fixture, "update-index", "--cacheinfo", f"160000,{pins[1]},{sub.name}")
+              regular.write_text("after")
+              fixture_index = fixture / ".git/index"
+              before = fixture_index.read_bytes()
+              state = git(fixture, *expected["GetSubmoduleStateFromIndex"])
+              diff = git(fixture, *expected["GetSubmoduleDiff"])
+              narrow = git(fixture, *expected["GetSubmoduleDiff"], "--", sub.name)
+              if (f"H 160000 {pins[1]} 0\t{sub.name}" not in state.splitlines()
+                      or f"-Subproject commit {pins[1]}" not in diff.splitlines()
+                      or f"+Subproject commit {pins[2]}" not in diff.splitlines()
+                      or diff != narrow or "ordinary" in diff
+                      or fixture_index.read_bytes() != before):
+                  raise SystemExit("Pinned Git argv fixture failed")
+              print("stage=gitlink-fixture-complete same_index_bytes=true narrow_parity=one_case", flush=True)
+          PY
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          printf '%s boot=%s stage=gitlink-verified\n' "$(date -u +%FT%TZ)" "$boot"
+
   setup-probe:
-    if: github.ref == 'refs/heads/main' && inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.parse_root_deps && !inputs.git_probe && !inputs.git_probe_sd
+    if: github.ref == 'refs/heads/main' && inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.parse_root_deps && !inputs.probe_gitlinks && !inputs.git_probe && !inputs.git_probe_sd
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 5
     steps:
@@ -320,7 +436,7 @@ jobs:
           printf 'Runner %s passed job initialization. No checkout or sync was run.\n' "$ACTUAL_RUNNER"
 
   sync-and-gn:
-    if: github.ref == 'refs/heads/main' && !inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.parse_root_deps && !inputs.git_probe && !inputs.git_probe_sd
+    if: github.ref == 'refs/heads/main' && !inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.parse_root_deps && !inputs.probe_gitlinks && !inputs.git_probe && !inputs.git_probe_sd
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 600
     defaults:
