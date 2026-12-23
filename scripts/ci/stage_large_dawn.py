@@ -35,6 +35,17 @@ def set_profile(name):
     global PIN, REMOTE, EXPECTED, RELPATH, SLUG, PACK_LIMIT, META_LIMIT, SPLIT_FINAL
     if name == "dawn":
         return
+    if name in {"hunspell", "wasm-corpus", "tflite"}:
+        profile = {
+            "hunspell": ("00f6e69c905b30fdf701cdcef6a517582d7e0028", "https://chromium.googlesource.com/chromium/deps/hunspell_dictionaries.git", (291051297, 243, 22310721, 0), "third_party/hunspell_dictionaries", 80, 96),
+            "wasm-corpus": ("1df5e50a45db9518a56ebb42cb020a94a090258b", "https://chromium.googlesource.com/v8/fuzzer_wasm_corpus.git", (10908530, 53876, 19809, 0), "testing/libfuzzer/fuzzers/wasm_corpus", 8, 24),
+            "tflite": ("961c96e7a721bed97b432b220c91ee567532dd58", "https://chromium.googlesource.com/external/github.com/tensorflow/tensorflow.git", (560321097, 37654, 10349765, 0), "third_party/tflite/src", 128, 160),
+        }[name]
+        PIN, REMOTE, EXPECTED, RELPATH, pack_mib, meta_mib = profile
+        SLUG = name
+        PACK_LIMIT, META_LIMIT = pack_mib * MIB, meta_mib * MIB
+        SPLIT_FINAL = True
+        return
     if name != "devtools":
         raise ValueError("Unknown measured large checkout")
     PIN = "40da9a2f224cd64c35cc55d804891e70885339ba"
