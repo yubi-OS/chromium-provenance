@@ -70,14 +70,16 @@ def set_profile(name):
         if name in {"rust-src-llvm-project", "rust-src-gcc"}:
             TREE_LIMIT, FETCH_TIMEOUT = 40 * MIB, 180
         return
-    if name in {"rust-native-source", "llvm-native-source", "crubit-native-source"}:
+    if name in {"rust-native-source", "llvm-native-source", "crubit-native-source", "bindgen-native-source", "crubit-abseil-source"}:
         profile = {
             "rust-native-source": ("96a18bf5ffa2b24f9cf3d1c731a9eb121c1acad9", "https://chromium.googlesource.com/external/github.com/rust-lang/rust", (229485048, 64038, 10044208, 13), "third_party/rust-src", 56, 80),
             "llvm-native-source": ("c3223914b50811fb3be915840f06456acb83d096", "https://chromium.googlesource.com/external/github.com/llvm/llvm-project", (2412981007, 188979, 25784677, 0), "third_party/llvm", 384, 416),
+            "bindgen-native-source": ("73c69d681eec90b84ffba4f993b5fb2f19580781", "https://chromium.googlesource.com/external/github.com/rust-lang/rust-bindgen", (9900886, 1414, 4601670, 0), "third_party/rust-toolchain-intermediate/bindgen-src", 6, 12),
+            "crubit-abseil-source": ("5650e9cf76d3be4318d5fa3af38ee483ddfd5e4a", "https://chromium.googlesource.com/external/github.com/abseil/abseil-cpp", (11347822, 1594, 163274, 0), "third_party/rust-toolchain-intermediate/crubit-abseil-src", 7, 13),
             "crubit-native-source": ("6cdbd6b427cbaf539e32c84d8df42a4830981304", "https://chromium.googlesource.com/external/github.com/google/crubit", (25770310, 3045, 1383813, 0), "third_party/rust-toolchain-intermediate/crubit", 8, 16),
         }[name]
         PIN, REMOTE, EXPECTED, RELPATH, pack_mib, meta_mib = profile
-        SLUG, NATIVE, SPLIT_FINAL = name, True, True
+        SLUG, NATIVE, SPLIT_FINAL = name, True, name not in {"bindgen-native-source", "crubit-abseil-source"}
         PACK_LIMIT, META_LIMIT = pack_mib * MIB, meta_mib * MIB
         GROUPS_PER_JOB = 3
         if name == "llvm-native-source":
@@ -584,8 +586,29 @@ def main(root, boot):
             # The base staging helper creates gitlink placeholders. Do not
             # fabricate a missing child or overwrite an existing repository.
             safe_dir(dest, dev, False)
-        if SLUG == "crubit-native-source":
+        if SLUG in {"crubit-native-source", "bindgen-native-source", "crubit-abseil-source"}:
             safe_dir(dest.parent, dev)
+        if SLUG == "crubit-abseil-source":
+            # Abseil tag 20260526.0 is locked to the exact commit by hosted
+            # evidence and pinned independently in the Chromium/Crubit files.
+            script = src / "tools/rust/build_crubit.py"
+            if script.is_symlink() or not script.is_file() or script.stat().st_dev != dev:
+                raise ValueError("Crubit build script is not a regular same-device file")
+            digest = git(src, "hash-object", "--no-filters", "--", "tools/rust/build_crubit.py", stdout=subprocess.PIPE, timeout=5).stdout.strip()
+            if digest != b"eeb4916c4e4799c4fd93e99b0c661aebea489c41":
+                raise ValueError("Crubit build script pin differs")
+            crubit = dest.parent / "crubit"
+            safe_dir(crubit, dev, False)
+            if crubit.resolve(strict=True) != crubit:
+                raise ValueError("Crubit source resolves through a link")
+            if git(crubit, "rev-parse", "--verify", "HEAD", stdout=subprocess.PIPE, timeout=5).stdout.strip() != b"6cdbd6b427cbaf539e32c84d8df42a4830981304":
+                raise ValueError("Crubit source HEAD differs")
+            manifest = crubit / "MODULE.bazel"
+            if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_dev != dev:
+                raise ValueError("Crubit manifest not a regular same-device file")
+            digest = git(crubit, "hash-object", "--no-filters", "--", "MODULE.bazel", stdout=subprocess.PIPE, timeout=5).stdout.strip()
+            if digest != b"0dfd830f4f3a0cf139c4d64e5390bf09b040d0ae":
+                raise ValueError("Crubit Abseil manifest differs")
         safe_dir(dest.parent, dev, False)
         original = safe_dir(dest, dev)
     else:
