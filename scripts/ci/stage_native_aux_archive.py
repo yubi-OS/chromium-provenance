@@ -200,8 +200,8 @@ def main(root,boot,key):
                     h=hashlib.sha256();count=0;existing=0
                     if os.path.lexists(path):
                         st=path.lstat()
-                        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_dev!=dev or st.st_size>amount or stat.S_IMODE(st.st_mode) not in (mode,0o644):
-                            raise ValueError('Existing unexpected file preserved')
+                        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_dev!=dev or st.st_nlink!=1 or st.st_size>amount or stat.S_IMODE(st.st_mode) not in (mode,0o600,0o640,0o644,0o660,0o664):
+                            raise ValueError(f'Existing unexpected staged file preserved: {n!r} mode={stat.S_IMODE(st.st_mode):04o} expected={mode:04o} size={st.st_size} expected_max={amount} owned={st.st_uid==os.getuid()} same_dev={st.st_dev==dev} links={st.st_nlink}')
                         existing=st.st_size
                     with src:
                         # Recover only a byte-identical existing prefix. Never truncate or replace.
