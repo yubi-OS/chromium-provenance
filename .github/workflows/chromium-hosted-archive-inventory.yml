@@ -1,0 +1,147 @@
+name: Chromium hosted archive inventory
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: chromium-hosted-archive-inventory
+  cancel-in-progress: false
+
+jobs:
+  inspect-pinned-archive:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - name: bullseye-arm64-sysroot
+            bucket: chrome-linux-sysroot
+            object: 278c36fe3a785d7f89fbe3f46956899a3bd49fe665f68dc667d6f626a951fcd6
+            sha256: 278c36fe3a785d7f89fbe3f46956899a3bd49fe665f68dc667d6f626a951fcd6
+            bytes: 18015920
+            generation: '1792192630237696'
+          - name: bullseye-amd64-sysroot
+            bucket: chrome-linux-sysroot
+            object: f851add76bdae472fb6c94b4f920bc4a132d85ac607951391297f636af7e934e
+            sha256: f851add76bdae472fb6c94b4f920bc4a132d85ac607951391297f636af7e934e
+            bytes: 19314716
+            generation: '1792192152972543'
+          - name: devtools-node-modules
+            bucket: chromium-nodejs
+            object: devtools-frontend/c67f72622077f8d20a0d641e63f95772120577b846ace3e3d434db9f13188350
+            sha256: c67f72622077f8d20a0d641e63f95772120577b846ace3e3d434db9f13188350
+            bytes: 25471299
+            generation: '1792758257766269'
+    steps:
+      - name: Validate public immutable GCS object and count archive contents without extraction
+        shell: bash
+        env:
+          ARCHIVE_NAME: ${{ matrix.name }}
+          BUCKET: ${{ matrix.bucket }}
+          OBJECT: ${{ matrix.object }}
+          SHA256: ${{ matrix.sha256 }}
+          BYTES: ${{ matrix.bytes }}
+          GENERATION: ${{ matrix.generation }}
+        run: |
+          set -euo pipefail
+          umask 077
+          timeout --kill-after=5s 120s python3 -I -B - <<'PY'
+          import hashlib
+          import os
+          import posixpath
+          import re
+          import tarfile
+          import tempfile
+          import urllib.parse
+          import urllib.request
+          from collections import Counter
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise RuntimeError("Unexpected redirect for pinned public object")
+
+          def archive_profile(stream):
+              seen = set()
+              counts = Counter()
+              expanded = 0
+              largest = 0
+              node_sentinel = False
+              for m in stream:
+                  counts["members"] += 1
+                  if counts["members"] > 120000 or m.size < 0:
+                      raise ValueError("Archive member or size guard exceeded")
+                  raw = m.name
+                  name = posixpath.normpath(raw)
+                  if len(raw) > 1024 or not raw or raw.startswith("/") or ".." in raw.split("/"):
+                      counts["unsafe_names"] += 1
+                  if name in seen:
+                      counts["duplicate_names"] += 1
+                  seen.add(name)
+                  if name.endswith("typescript/package.json") and m.isfile():
+                      node_sentinel = True
+                  if m.isfile():
+                      counts["files"] += 1
+                      expanded += m.size
+                      largest = max(largest, m.size)
+                      if expanded > 1073741824:
+                          raise ValueError("Unpacked byte budget exceeded")
+                  elif m.isdir():
+                      counts["dirs"] += 1
+                  elif m.issym() or m.islnk():
+                      kind = "symlink" if m.issym() else "hardlink"
+                      counts[kind] += 1
+                      link = m.linkname
+                      target = posixpath.normpath(posixpath.join(posixpath.dirname(name) if m.issym() else "", link))
+                      if link.startswith("/"):
+                          counts[kind + "_absolute"] += 1
+                      elif target == ".." or target.startswith("../"):
+                          counts[kind + "_exits"] += 1
+                  else:
+                      counts["special"] += 1
+              return counts, expanded, largest, node_sentinel
+
+          name, bucket, obj, expected, generation = (os.environ[k] for k in (
+              "ARCHIVE_NAME", "BUCKET", "OBJECT", "SHA256", "GENERATION"))
+          size = int(os.environ["BYTES"])
+          if (bucket not in {"chrome-linux-sysroot", "chromium-nodejs"} or
+                  not re.fullmatch(r"[A-Za-z0-9._/-]{1,200}", obj) or
+                  not re.fullmatch(r"[0-9a-f]{64}", expected) or
+                  not re.fullmatch(r"[0-9]{16}", generation) or not 0 < size <= 32 * 1024**2):
+              raise ValueError("Object scope rejected")
+          url = ("https://storage.googleapis.com/download/storage/v1/b/" + bucket
+                 + "/o/" + urllib.parse.quote(obj, safe="")
+                 + "?" + urllib.parse.urlencode({"alt": "media", "generation": generation}))
+          opener = urllib.request.build_opener(NoRedirect)
+          with tempfile.TemporaryFile(dir=os.environ["RUNNER_TEMP"]) as payload:
+              digest = hashlib.sha256()
+              actual = 0
+              with opener.open(url, timeout=20) as response:
+                  if response.status != 200 or int(response.headers.get("Content-Length", "-1")) != size:
+                      raise ValueError("Unexpected response status or advertised length")
+                  reported = response.headers.get("x-goog-generation")
+                  if reported is not None and reported != generation:
+                      raise ValueError("Unexpected object generation")
+                  for block in iter(lambda: response.read(262144), b""):
+                      actual += len(block)
+                      if actual > size:
+                          raise ValueError("Pinned compressed length exceeded")
+                      digest.update(block)
+                      payload.write(block)
+              if actual != size or digest.hexdigest() != expected:
+                  raise ValueError("Pinned length/hash mismatch")
+              payload.seek(0)
+              with tarfile.open(fileobj=payload, mode="r|*") as stream:
+                  counts, expanded, largest, sentinel = archive_profile(stream)
+              fields = " ".join(f"{k}={counts[k]}" for k in (
+                  "members", "files", "dirs", "symlink", "hardlink", "symlink_absolute",
+                  "symlink_exits", "hardlink_absolute", "hardlink_exits", "unsafe_names",
+                  "duplicate_names", "special"))
+              print(f"stage=hosted-archive-verified name={name} generation={generation} sha256={expected} "
+                    f"compressed_bytes={actual} expanded_file_bytes={expanded} max_file_bytes={largest} "
+                    f"typescript_sentinel={int(sentinel)} {fields}", flush=True)
+          PY
