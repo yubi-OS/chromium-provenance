@@ -34,6 +34,10 @@ on:
           - staged-spirv-tools
           - staged-vulkan-validation
           - staged-oak
+          - staged-angle-rapidjson
+          - staged-openscreen-buildtools
+          - staged-openscreen-simple-dns
+          - staged-openscreen-tinycbor
           - staged-compiler-rt
           - staged-eigen3
           - staged-ffmpeg
@@ -105,6 +109,28 @@ jobs:
             test "$(git hash-object --no-filters -- "$path")" = "${pair#*:}"
           done
           test -f "$root/.gclient" && test ! -L "$root/.gclient"
+          case "$DEPENDENCY_BATCH" in
+            staged-angle-rapidjson)
+              NESTED_REL=src/third_party/angle; NESTED_PIN=a7c669049dfa4981aa817c3132148d7e765645e2; deps_blob=ba604f6dcb9287041e3daaf689d7a24879062f41 ;;
+            staged-openscreen-buildtools|staged-openscreen-simple-dns|staged-openscreen-tinycbor)
+              NESTED_REL=src/third_party/openscreen/src; NESTED_PIN=f054d85ef869fc3bb267a11abe36f038b6cd8e5c; deps_blob=31b2b67e2ffab0c22bdf25f860b163c97a914200 ;;
+            *) NESTED_REL=; NESTED_PIN=; deps_blob= ;;
+          esac
+          export NESTED_REL NESTED_PIN
+          if [ -n "$NESTED_REL" ]; then
+            parent="$root/$NESTED_REL"
+            test "$(realpath -e -- "$parent")" = "$parent"
+            test -d "$parent/.git" && test ! -L "$parent/.git"
+            test -d "$parent/.git/objects" && test ! -L "$parent/.git/objects"
+            test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$parent/.git/objects")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+            test ! -e "$parent/.git/objects/info/alternates" && test ! -L "$parent/.git/objects/info/alternates"
+            test -f "$parent/DEPS" && test ! -L "$parent/DEPS"
+            test "$(git -C "$root/src" ls-tree HEAD -- "${NESTED_REL#src/}")" = "$(printf '160000 commit %s\t%s' "$NESTED_PIN" "${NESTED_REL#src/}")"
+            test "$(git -C "$parent" rev-parse --verify HEAD)" = "$NESTED_PIN"
+            test "$(git -C "$parent" rev-parse --verify HEAD:DEPS)" = "$deps_blob"
+            test "$(stat -c %s -- "$parent/DEPS")" -le 262144
+            test "$(git hash-object --no-filters -- "$parent/DEPS")" = "$deps_blob"
+          fi
           export DEPOT_TOOLS_METRICS=0 DEPOT_TOOLS_COLLECT_METRICS=0
           boot=$(cat /proc/sys/kernel/random/boot_id)
           printf '%s boot=%s stage=dependency-recovery-preflight\n' "$(date -u +%FT%TZ)" "$boot"
@@ -142,6 +168,11 @@ jobs:
               "staged-spirv-tools": ("src/third_party/spirv-tools/src",),
               "staged-vulkan-validation": ("src/third_party/vulkan-validation-layers/src",),
               "staged-oak": ("src/third_party/oak/src",),
+              "staged-angle-rapidjson": ("src/third_party/angle/third_party/rapidjson/src",),
+              "staged-openscreen-buildtools": ("src/third_party/openscreen/src/buildtools",),
+              "staged-openscreen-simple-dns": ("src/third_party/openscreen/src/third_party/simple_dns/src",),
+              "staged-openscreen-tinycbor": ("src/third_party/openscreen/src/third_party/tinycbor/src",),
+
               "staged-compiler-rt": ("src/third_party/compiler-rt/src",),
               "staged-eigen3": ("src/third_party/eigen3/src",),
               "staged-ffmpeg": ("src/third_party/ffmpeg",),
@@ -194,6 +225,10 @@ jobs:
           candidates = batches[batch_name]
           # Hosted runs 51224227723, 51226005609 51227302026, 51227738026 and 51229177159 verified the exact pinned full trees.
           profiles = {
+              "staged-angle-rapidjson": (3, 3513703, 313, 687491, 8, "https://chromium.googlesource.com/external/github.com/Tencent/rapidjson", "297637bc0a0f00dc504dbc1a47ebdaa577f8ae19"),
+              "staged-openscreen-buildtools": (2, 241940, 85, 70935, 4, "https://chromium.googlesource.com/chromium/src/buildtools", "4277578aa9c45906e51ad33cac1a5a7ad5288010"),
+              "staged-openscreen-simple-dns": (2, 455308, 132, 28451, 4, "https://chromium.googlesource.com/external/github.com/balliegojr/simple-dns.git", "5c7ec98798d7c9f7d76df7aa3bbe754913ff5159"),
+              "staged-openscreen-tinycbor": (2, 563729, 65, 101192, 4, "https://chromium.googlesource.com/external/github.com/intel/tinycbor.git", "0cb8ba93637a18e4497e85a3f5c681ee7dba38f4"),
               "staged-crossbench-web-tests": (77, 79400666, 785, 11682032, 155, "https://chromium.googlesource.com/chromium/web-tests.git", "41aa922b8818757d52e50e37e7f27fbfd116c566"),
               "staged-xnnpack": (15, 164373802, 12715, 1505953, 176, "https://chromium.googlesource.com/external/github.com/google/XNNPACK.git", "82be86388c131862c3673c177d9dbcd5d3e3844d"),
               "staged-nearby": (11, 105310895, 3065, 7271844, 116, "https://chromium.googlesource.com/external/github.com/google/nearby-connections.git", "0bad8b0c9877f92eeeb550654f1ea51a71a085e4"),
@@ -237,6 +272,8 @@ jobs:
                                "https://chromium.googlesource.com/external/github.com/libexpat/libexpat.git",
                                "a851869e111c06fbcdc89edf639abf5fc2b6deba"),
           }
+          nested_rel = os.environ['NESTED_REL']
+          nested_pin = os.environ['NESTED_PIN']
           measured = profiles.get(batch_name)
           mib = 1024 * 1024
 
@@ -277,7 +314,23 @@ jobs:
                       solution.ParseDepsFile(read_submodule_state=False)
                       if not solution.deps_parsed or solution.git_dependencies_state != "SYNC":
                           raise RuntimeError("Unexpected root dependencies mode")
-                      for dep in solution.dependencies:
+                      deps = solution.dependencies
+                      if nested_rel:
+                          parents = [d for d in deps if d.name == nested_rel and d.should_process and isinstance(d, gclient.GitDependency)]
+                          if len(parents) != 1:
+                              raise RuntimeError("Expected one active reviewed parent")
+                          parent = parents[0]
+                          if (not parent.should_recurse or nested_rel not in solution.recursedeps
+                                  or parent.deps_file != "DEPS"
+                                  or (parent.url or "").rpartition("@")[2] != nested_pin):
+                              raise RuntimeError("Immutable parent pin or recursion declaration does not match")
+                          if any(d.name in candidates and d.should_process for d in deps):
+                              raise RuntimeError("Nested scope unexpectedly overlaps a direct dependency")
+                          parent.ParseDepsFile(read_submodule_state=False)
+                          if not parent.deps_parsed or parent.git_dependencies_state != "SYNC":
+                              raise RuntimeError("Unexpected nested dependency mode")
+                          deps = parent.dependencies
+                      for dep in deps:
                           if not isinstance(dep, gclient.GitDependency) or not dep.should_process:
                               continue
                           name = dep.name
@@ -471,7 +524,7 @@ jobs:
                           if payload_bytes > (measured[1] if measured else 24 * mib) or file_count > (measured[2] if measured else 10000):
                               raise ValueError("staged tree exceeds this recovery batch budget")
                       print(f"stage=dependency-tree-size path={name} bytes={payload_bytes} files={file_count} nested_gitlinks={nested}", flush=True)
-                      expected_nested = {"staged-angle": 77, "staged-openscreen": 25, "staged-breakpad": 2, "staged-crossbench-web-tests": 2, "staged-nearby": 9}.get(batch_name, 0)
+                      expected_nested = {"staged-angle": 77, "staged-angle-rapidjson": 1, "staged-openscreen-simple-dns": 1, "staged-openscreen": 25, "staged-breakpad": 2, "staged-crossbench-web-tests": 2, "staged-nearby": 9}.get(batch_name, 0)
                       if measured and ((payload_bytes, file_count, largest) != measured[1:4] or nested != expected_nested):
                           raise ValueError("Fetched tree differs from hosted size receipt")
                       git("checkout", "-q", "--detach", pin, timeout=20 if measured else 5)
@@ -512,7 +565,7 @@ jobs:
                   os.close(parent)
 
           plan = pinned_plan()
-          repo = root / "src"
+          repo = root / (nested_rel or "src")
           prefix = "https://chromium.googlesource.com/"
           git_env = {"PATH": os.environ["PATH"], "HOME": "/dev/shm", "LC_ALL": "C",
                      "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -531,11 +584,14 @@ jobs:
                       raise ValueError("Pinned remote or revision differs from hosted size receipt")
                   if not measured and (not remote.startswith(prefix) or not re.fullmatch(r"[a-zA-Z0-9_./+-]+", remote[len(prefix):])):
                       raise ValueError("remote is not an approved Chromium mirror")
-                  path = name.removeprefix("src/")
+                  prefix_path = (nested_rel or "src") + "/"
+                  if not name.startswith(prefix_path):
+                      raise ValueError("Dependency target lies outside its reviewed parent")
+                  path = name.removeprefix(prefix_path)
                   raw = subprocess.run(["git", "-C", str(repo), "ls-tree", "-z", "HEAD", "--", path],
                                        env=git_env, stdout=subprocess.PIPE, timeout=4, check=True).stdout
                   if raw != f"160000 commit {pin}\t{path}\0".encode("ascii"):
-                      raise ValueError("immutable root tree independently disagrees with DEPS pin")
+                      raise ValueError("immutable owning tree independently disagrees with DEPS pin")
                   print(f"stage=dependency-pin-agreement path={name} pin={pin}", flush=True)
                   results[name] = restore(name, remote, pin)
               except (OSError, ValueError, KeyError, subprocess.SubprocessError, SystemExit) as exc:
