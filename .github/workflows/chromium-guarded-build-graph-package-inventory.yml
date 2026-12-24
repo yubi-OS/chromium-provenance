@@ -1,0 +1,89 @@
+name: Chromium guarded build graph package inventory
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: chromium-high-mem
+  cancel-in-progress: false
+jobs:
+  graph-inventory:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Read only verified Chrome graph inputs and pinned package paths
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          test "$ACTUAL_RUNNER" = ubuntu
+          test "$(uname -m)" = aarch64
+          root=$(realpath -e -- /mnt/extended/chromium-build)
+          test "$root" = /srv/chromium-ci/chromium-build
+          src="$root/src"
+          out="$src/out/arm64-release"
+          medium='/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          for p in "$src" "$out"; do
+            test "$(realpath -e -- "$p")" = "$p"
+            test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$p")" = "$medium"
+            test "$(stat -c %u -- "$p")" = "$(id -u)"
+          done
+          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          boot=$(cat /proc/sys/kernel/random/boot_id)
+          printf '%s boot=%s stage=graph-package-preflight\n' "$(date -u +%FT%TZ)" "$boot"
+          printf '%s  %s\n' 3cc62be35e2ccd314a643c147c1dd4dfecd88afe1e7c6e9b1e019a7d190c7a28 "$out/.antimony-arm64-gn-verified.json" | sha256sum -c -
+          /usr/bin/ninja --version
+          /usr/bin/ninja -t list | grep -E '^ *inputs[[:space:]]'
+          work=$(mktemp -d /dev/shm/chromium-input-graph.XXXXXXXX)
+          trap 'rm -rf -- "$work"' EXIT
+          timeout --kill-after=5s 90s nice -n 19 ionice -c3 python3 -I -B -c 'import os,resource,sys; n=64*1024**2; resource.setrlimit(resource.RLIMIT_FSIZE,(n,n)); os.execvp(sys.argv[1],sys.argv[1:])' /usr/bin/ninja -C "$out" -t inputs chrome > "$work/inputs.txt"
+          printf 'graph-manifest-bytes=%s\n' "$(stat -c %s "$work/inputs.txt")"
+          timeout --kill-after=5s 90s nice -n 19 ionice -c3 python3 -I -B "$GITHUB_WORKSPACE/scripts/ci/guarded_ninja_package_inventory.py" "$src" "$out" "$work/inputs.txt"
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          printf '%s boot=%s stage=graph-package-postflight\n' "$(date -u +%FT%TZ)" "$boot"
+  llvm-bindings-inventory:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Measure official pinned archive Python bindings only
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "${RUNNER_TEMP:?}/chromium-libclang-bindings.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          archive="$work/libclang.tar.xz"
+          timeout --kill-after=3s 90s curl --fail --silent --show-error --location --max-redirs 2 --proto '=https' --proto-redir '=https' --max-filesize 23178056 -o "$archive" 'https://storage.googleapis.com/chromium-browser-clang/Linux_x64/rust-libclang-96a18bf5ffa2b24f9cf3d1c731a9eb121c1acad9-4-llvmorg-24-init-17044-gc3223914.tar.xz?generation=1793896096203442'
+          test "$(stat -c %s "$archive")" = 23178056
+          printf '%s  %s\n' a111564c0a12e67af48bfb093377671cc453a8d6a4308fc4822a37b44556c51a "$archive" | sha256sum -c -
+          python3 -I -B - "$archive" <<'PY'
+          import hashlib,sys,tarfile
+          from pathlib import PurePosixPath
+          required={"bindings/python/clang/cindex.py","bindings/python/clang/__init__.py"}
+          observed={}
+          with tarfile.open(sys.argv[1],"r:xz") as tar:
+              for m in tar:
+                  p=PurePosixPath(m.name)
+                  if p.is_absolute() or ".." in p.parts:raise ValueError("Unexpected archive path")
+                  n=str(p)
+                  if n in required:
+                      if not m.isfile() or n in observed or m.size>2*1024**2:raise ValueError("Unexpected bindings entry")
+                      with tar.extractfile(m) as f:observed[n]=(m.size,hashlib.file_digest(f,"sha256").hexdigest())
+                  if n.startswith("lib/libclang"):
+                      print(f"library-archive-entry {n} bytes={m.size} type={m.type!r} link={m.linkname}")
+          if set(observed)!=required:raise ValueError("Missing pinned binding files")
+          for n,(size,sha) in sorted(observed.items()):
+              print(f"stage=metagen-binding-hosted-verified path={n} bytes={size} sha256={sha}")
+          PY
