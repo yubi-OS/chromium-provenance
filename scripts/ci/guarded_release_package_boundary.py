@@ -109,6 +109,17 @@ def base(out, dev):
         result['pinned_node_transition_sha256'] = digest(pinned, dev)
     elif os.path.lexists(out / '.antimony-arm64-release-pinned-node-transition.json'):
         raise ValueError('Missing prior Node transition evidence')
+    chip = out / '.antimony-arm64-chip-source-transition.json'
+    record = load(chip, dev)
+    if (record.get('baseline_tree') != '499a4c36f2d7f6984b7dab568d1bfc47448907a9'
+            or record.get('plan_sha256') != result['plan_sha256']
+            or record.get('gn_receipt_sha256') != result['gn_receipt_sha256']
+            or record.get('pinned_node_transition_sha256') != result.get('pinned_node_transition_sha256')
+            or record.get('patch_sha256') != 'bd2d0bbba1682dbef1516e2e51f91e3e77351d564a936c46b1de78e56e297ce3'
+            or record.get('new_blob') != '6c6fc2fc4b8e726f5f91e98237eaef297164b211'
+            or digest(out.parents[1] / 'chrome/browser/ui/views/location_bar/provenance_chip_view.cc', dev) != 'f31acb9dca401ea4756cbbe71d11d6d77930f64c84fa102d3e64b056aab71634'):
+        raise ValueError('Chip source transition receipt differs')
+    result['chip_source_transition_sha256'] = digest(chip, dev)
     return result
 
 

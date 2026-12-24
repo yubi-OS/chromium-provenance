@@ -24,8 +24,13 @@ work=$(mktemp -d /dev/shm/chromium-guarded-release.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/evidence"
 mapfile -t patches < <(find "$repo/patches/patches-159" -maxdepth 1 -type f -name '0*.patch' -print | LC_ALL=C sort)
-test "${#patches[@]}" = 42
-bash "$repo/scripts/ci/verify_guarded_release_overlay.sh" "$src" 320e043c27115e490236803d38a3bac84239eff5 "$work/evidence" "${patches[@]}"
+test "${#patches[@]}" = 43
+if test "$phase" = configure; then
+  # The existing configure path remains tied to its original 42-member source seal.
+  bash "$repo/scripts/ci/verify_guarded_release_overlay.sh" "$src" 320e043c27115e490236803d38a3bac84239eff5 "$work/evidence" "${patches[@]:0:42}"
+else
+  bash "$repo/scripts/ci/verify_guarded_release_overlay_43.sh" "$src" 320e043c27115e490236803d38a3bac84239eff5 "$work/evidence" "$phase" "${patches[@]}"
+fi
 health
 python3 -I -B "$repo/scripts/ci/guarded_release_package_boundary.py" source "$src"
 # Confirm release packager tools exist before the long browser compile.
@@ -179,6 +184,9 @@ for k,n in [('plan_sha256','.antimony-arm64-release-owner.json'),('args_sha256',
     if sha(out/n)!=r[k]:raise ValueError('GN receipt differs '+n)
 if sha(out.parents[1]/'build/config/gclient_args.gni')!=r['gclient_args_sha256']:raise ValueError('GN input differs from configure receipt')
 PY
+  health
+  python3 -I -B "$repo/scripts/ci/guarded_chip_transition.py" "$phase" "$src" "$out" "$work/evidence/chip-transition-trees.txt"
+  health
   boundary="$repo/scripts/ci/guarded_release_package_boundary.py"
   python3 -I -B "$boundary" "$phase-pre" "$out"
   # CPU affinity limits LLVM ThinLTO; package runs are separate and serial.

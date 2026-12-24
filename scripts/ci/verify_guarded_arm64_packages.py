@@ -136,6 +136,20 @@ def main(out,boot):
         result['pinned_node_transition_sha256']=hashfile(pinned,dev)
     elif 'node_transition_sha256' in built or 'pinned_node_transition_sha256' in built or os.path.lexists(out/'.antimony-arm64-release-pinned-node-transition.json'):
         raise ValueError('Missing Node transition evidence')
+    chip=out/'.antimony-arm64-chip-source-transition.json'
+    regular(chip,dev)
+    chip_record=json.loads(chip.read_text())
+    chip_sha=hashfile(chip,dev)
+    if (chip_sha!=built.get('chip_source_transition_sha256')
+            or chip_record.get('baseline_tree')!='499a4c36f2d7f6984b7dab568d1bfc47448907a9'
+            or chip_record.get('plan_sha256')!=result['plan_sha256']
+            or chip_record.get('gn_receipt_sha256')!=result['gn_receipt_sha256']
+            or chip_record.get('pinned_node_transition_sha256')!=result.get('pinned_node_transition_sha256')
+            or chip_record.get('patch_sha256')!='bd2d0bbba1682dbef1516e2e51f91e3e77351d564a936c46b1de78e56e297ce3'
+            or chip_record.get('new_blob')!='6c6fc2fc4b8e726f5f91e98237eaef297164b211'
+            or hashfile(out.parents[1]/'chrome/browser/ui/views/location_bar/provenance_chip_view.cc',dev)!='f31acb9dca401ea4756cbbe71d11d6d77930f64c84fa102d3e64b056aab71634'):
+        raise ValueError('Chip source transition differs from build proof')
+    result['chip_source_transition_sha256']=chip_sha
     with tempfile.TemporaryDirectory(dir='/dev/shm',prefix='antimony-package-verify-') as td:
         td=Path(td)
         for p,fn,meta in ((d,inner_deb,deb),(r,inner_rpm,dict(zip(['name','version','release','arch'],fields)))):

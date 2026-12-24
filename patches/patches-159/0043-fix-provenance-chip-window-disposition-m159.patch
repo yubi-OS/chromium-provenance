@@ -1,0 +1,22 @@
+From e6b43330be2a67260268e26238e936b35499fbf1 Mon Sep 17 00:00:00 2001
+From: SOS AGENT <sos-agent@example.invalid>
+Date: Thu, 24 Dec 2026 11:50:00 +0000
+Subject: [PATCH] fix(ui): use M159 window disposition enum in provenance chip
+
+---
+ chrome/browser/ui/views/location_bar/provenance_chip_view.cc | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/chrome/browser/ui/views/location_bar/provenance_chip_view.cc b/chrome/browser/ui/views/location_bar/provenance_chip_view.cc
+index 005c0f6a95736e7690066971ba681be758aea5a7..6c6fc2fc4b8e726f5f91e98237eaef297164b211 100644
+--- a/chrome/browser/ui/views/location_bar/provenance_chip_view.cc
++++ b/chrome/browser/ui/views/location_bar/provenance_chip_view.cc
+@@ -97,7 +97,7 @@ void ProvenanceChipView::OnChipPressed() {
+   NavigateParams params(
+       Profile::FromBrowserContext(contents->GetBrowserContext()),
+       GURL("chrome://settings/provenance"), ui::PAGE_TRANSITION_TYPED);
+-  params.disposition = WindowOpenDisposition::NEW_FOREGROUND_TAB;
++  params.disposition = WindowOpenDisposition::kNewForegroundTab;
+   // Navigate is in the global namespace on this tree (not chrome::).
+   ::Navigate(&params);
+ }

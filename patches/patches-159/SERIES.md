@@ -3,12 +3,14 @@
 | | |
 |---|---|
 | Base | Chromium Stable **159.0.8154.112**, `src@320e043c27115e490236803d38a3bac84239eff5` ("[M159] LevelDB: disable reuse_logs") |
-| Patches | 42 (`0001`–`0042`). `git format-patch --binary` output; icon/PNG/ICO changes are binary hunks |
+| Patches | 43 (`0001`–`0043`). `git format-patch --binary` output; icon/PNG/ICO changes are binary hunks |
 | Derived from | `patches-156/0001..0039` (base `1d17a2e2`), rebased; plus `0040` (restores `patches-153/0020`), `0041` (Regression #1), `0042` (Regression #2) |
 | Apply | `git am patches-159/0*.patch` on a `320e043c` checkout. Apply in order: later patches modify files that earlier ones create, so a single `git apply --check 0*.patch` over all files fails by design. That is a git limitation; the original `patches-156` fails the same way at `0003`. |
 
 
 **2026-12-23 ARM64 bootstrap correction:** patch 0039 now additionally supplies `[target.aarch64-unknown-linux-gnu]` in `tools/rust/config.toml.template`, using the same external LLVM paths as the existing Linux x86-64 target. Without this target table the Rust bootstrap would fall back to its own LLVM source build despite Chromium's separately compiled pinned LLVM. Exact Chromium base template blob `c9fd135422c8f717eb8859d6a30267a279e5e775`, expected postimage `94abc788e4b5f636d5e7f1c32e7020dae65f6f4e`. The revised 0039 passed `git apply --check --whitespace=error` and `git apply` against all six exact upstream files, and the rendered TOML target entries agree. The prior full-series results below describe the December 17 verification; the updated complete series and actual host placement are still to be rerun.
+
+**2026-12-24 M159 compile correction (0043):** native ARM64 build run 51502236897 attempt 2 reached 12,102/12,523 remaining Ninja actions before the chip translation unit failed at `WindowOpenDisposition::NEW_FOREGROUND_TAB`. The pinned M159 Mojo alias declares `kNewForegroundTab = 3`. Patch 0043 changes only that enum name; the destination and foreground-tab navigation are unchanged. Off-host strict application and `git am` on the exact reconstructed file passed, from blob `005c0f6a95736e7690066971ba681be758aea5a7` to `6c6fc2fc4b8e726f5f91e98237eaef297164b211`. The previous 42-member tree and immutable native/GN receipts remain baseline evidence; the guarded release lane derives and verifies the corrected tree and records the separate source transition. Complete native compilation and package verification are still pending.
 
 ## Verification (clean room)
 
@@ -76,6 +78,8 @@ Status is relative to `patches-156` applied on `320e043c`:
 | 0040 | args: release is_official_build + chrome_pgo_phase=0 (arm64) | 1 | **new** (args aligned with the overlay's `docs/arm64-release-args.gn`) |
 | 0041 | fix(provenance): first-visit full block, no reload churn, live mode (Regression #1) | 11 | **new** |
 | 0042 | ui: remove "Ask" AI badge + all AI omnibox page actions (Regression #2) | 3 | **new** |
+
+| 0043 | fix(ui): M159 foreground-tab enum for provenance chip | 1 | **new** |
 
 Net check: every file the series adds is byte-identical to net-156, except `provenance_page.ts` (intentional, `0016`) and the files `0041` changes. Every hunk on an upstream file has the same +/- lines as net-156, except the resolutions listed below.
 
