@@ -78,6 +78,9 @@ preserved(owner,data);preserved(out/'args.gn',(w/'args.gn').read_bytes())
 print('stage=arm64-release-plan-verified sha256='+hashlib.sha256(data).hexdigest())
 PY
 health
+owned_dir "$src/build/config"
+timeout --kill-after=3s 60s nice -n 19 ionice -c3 python3 -I -B "$repo/scripts/ci/guarded_gclient_gn_args.py" "$phase" "$root"
+health
 cd "$src"
 gn="$src/buildtools/linux64/gn"
 if test "$phase" = configure; then
@@ -99,7 +102,7 @@ def sha(p):
     s=p.lstat()
     if not stat.S_ISREG(s.st_mode) or p.resolve()!=p or s.st_uid!=os.getuid() or s.st_dev!=out.stat().st_dev:raise ValueError('Unexpected GN output '+str(p))
     with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
-r={'plan_sha256':sha(out/'.antimony-arm64-release-owner.json'),'args_sha256':sha(out/'args.gn'),'build_ninja_sha256':sha(out/'build.ninja'),'toolchain_ninja_sha256':sha(out/'toolchain.ninja'),'effective_args':{p.stem[3:]:p.read_text().strip() for p in w.glob('gn-*.txt')}}
+r={'plan_sha256':sha(out/'.antimony-arm64-release-owner.json'),'args_sha256':sha(out/'args.gn'),'build_ninja_sha256':sha(out/'build.ninja'),'toolchain_ninja_sha256':sha(out/'toolchain.ninja'),'gclient_args_sha256':sha(out.parents[1]/'build/config/gclient_args.gni'),'effective_args':{p.stem[3:]:p.read_text().strip() for p in w.glob('gn-*.txt')}}
 p=out/'.antimony-arm64-gn-verified.json';data=(json.dumps(r,sort_keys=True,separators=(',',':'))+'\n').encode()
 if os.path.lexists(p):
     sha(p)
@@ -119,6 +122,7 @@ def sha(p):
 proof=out/'.antimony-arm64-gn-verified.json';sha(proof);r=json.loads(proof.read_text())
 for k,n in [('plan_sha256','.antimony-arm64-release-owner.json'),('args_sha256','args.gn'),('build_ninja_sha256','build.ninja'),('toolchain_ninja_sha256','toolchain.ninja')]:
     if sha(out/n)!=r[k]:raise ValueError('GN receipt differs '+n)
+if sha(out.parents[1]/'build/config/gclient_args.gni')!=r['gclient_args_sha256']:raise ValueError('GN input differs from configure receipt')
 PY
   boundary="$repo/scripts/ci/guarded_release_package_boundary.py"
   python3 -I -B "$boundary" "$phase-pre" "$out"
