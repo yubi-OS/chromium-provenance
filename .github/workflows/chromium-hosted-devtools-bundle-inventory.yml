@@ -1,0 +1,158 @@
+name: Chromium hosted DevTools bundle inputs inventory
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: chromium-hosted-devtools-bundle-inventory
+  cancel-in-progress: false
+
+jobs:
+  pin-package:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Resolve exact CIPD revision and verify its archive off the SD runner
+        shell: bash
+        env:
+          TOOL_NAME: esbuild-arm64
+          PACKAGE: infra/3pp/tools/esbuild/linux-arm64
+          VERSION: version:3@0.28.2.chromium.2
+          BINARY: esbuild
+          MACHINE: '183'
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d "${RUNNER_TEMP:?}/chromium-cipd.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir "$work/home" "$work/infra"
+          export HOME="$work/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+          export GIT_TERMINAL_PROMPT=0
+          depot=f16280dcfa3b87960a46ddd57f019f0f6a66c683
+          bounded() {
+            timeout --kill-after=4s 75s python3 -I -B -c 'import os,resource,sys; n=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_FSIZE,(n,n)); os.execvp(sys.argv[2],sys.argv[2:])' "$@"
+          }
+          git init -q --bare --template= "$work/depot.git"
+          bounded 33554432 git -C "$work/depot.git" -c http.followRedirects=false -c fetch.unpackLimit=1 -c gc.auto=0 fetch --depth=1 --no-tags https://chromium.googlesource.com/chromium/tools/depot_tools.git "$depot"
+          test "$(git -C "$work/depot.git" rev-parse --verify 'FETCH_HEAD^{commit}')" = "$depot"
+          bootver=$(git -C "$work/depot.git" show "$depot:cipd_client_version")
+          [[ "$bootver" =~ ^git_revision:[0-9a-f]{40}$ ]]
+          bootsha=$(git -C "$work/depot.git" show "$depot:cipd_client_version.digests" | awk '$1=="linux-amd64" && $2=="sha256" {print $3}')
+          [[ "$bootsha" =~ ^[0-9a-f]{64}$ ]]
+          bounded 33554432 curl --fail --silent --show-error --location --max-redirs 4 --proto '=https' --proto-redir '=https' --get --data-urlencode "platform=linux-amd64" --data-urlencode "version=$bootver" -o "$work/cipd" https://chrome-infra-packages.appspot.com/client
+          printf '%s  %s\n' "$bootsha" "$work/cipd" | sha256sum -c -
+          chmod 0700 "$work/cipd"
+          bounded 67108864 "$work/cipd" pkg-fetch "$PACKAGE" -version "$VERSION" -out "$work/package.zip" -json-output "$work/pin.json"
+          python3 -I -B - "$work" <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          work = Path(sys.argv[1])
+          pkg = work / "package.zip"
+          name = os.environ["TOOL_NAME"]
+          binary = os.environ["BINARY"]
+          pin = json.loads((work / "pin.json").read_text())["result"]
+          instance = pin["instance_id"]
+          if pin["package"] != os.environ["PACKAGE"] or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", instance):
+              raise ValueError("Unexpected immutable CIPD receipt")
+          with zipfile.ZipFile(pkg) as arc:
+              entries = arc.infolist()
+              names = set()
+              tree = 0
+              for f in entries:
+                  path = PurePosixPath(f.filename)
+                  if path.is_absolute() or ".." in path.parts or f.filename in names:
+                      raise ValueError("Unsafe or duplicate CIPD archive path")
+                  names.add(f.filename)
+                  tree += f.file_size
+                  print(f"member {f.filename} bytes={f.file_size} mode={f.external_attr >> 16:o}")
+              if len(entries) > 50000 or tree > 512 * 1024**2 or binary not in names:
+                  raise ValueError("Unexpected CIPD profile")
+              if name == "chromium-typescript" and "lib/lib.dom.d.ts" not in names:
+                  raise ValueError("Missing Chromium-patched declaration input")
+              with arc.open(binary) as stream:
+                  head = stream.read(20)
+                  if head[:6] != b"\x7fELF\x02\x01" or len(head) != 20 or int.from_bytes(head[18:20], "little") != int(os.environ["MACHINE"]):
+                      raise ValueError("CIPD program is not the expected architecture")
+                  program_hash = hashlib.sha256(head)
+                  for block in iter(lambda: stream.read(262144), b""):
+                      program_hash.update(block)
+          with pkg.open("rb") as f:
+              archive_sha = hashlib.file_digest(f, "sha256").hexdigest()
+          print(f"stage=cipd-hosted-verified name={name} package={pin['package']} instance={instance} "
+                f"archive_sha256={archive_sha} archive_bytes={pkg.stat().st_size} "
+                f"expanded_bytes={tree} entries={len(entries)} binary_sha256={program_hash.hexdigest()}", flush=True)
+          PY
+
+  node-modules:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Measure exact DevTools GCS npm archive off-device
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "${RUNNER_TEMP:?}/devtools-node.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          archive="$work/node_modules.tar.gz"
+          sha=c67f72622077f8d20a0d641e63f95772120577b846ace3e3d434db9f13188350
+          timeout --kill-after=3s 90s curl --fail --silent --show-error --location --max-redirs 2 --proto '=https' --proto-redir '=https' --max-filesize 25471299 -o "$archive" "https://storage.googleapis.com/chromium-nodejs/devtools-frontend/$sha?generation=1792758257766269"
+          test "$(stat -c %s "$archive")" = 25471299
+          printf '%s  %s\n' "$sha" "$archive" | sha256sum -c -
+          python3 -I -B - "$archive" <<'PY'
+          import collections,hashlib,json,posixpath,sys,tarfile
+          from pathlib import PurePosixPath
+          names={}
+          total=0
+          kinds=collections.Counter()
+          groups=collections.Counter()
+          links=[]
+          with tarfile.open(sys.argv[1],"r:gz") as tar:
+              for m in tar:
+                  p=PurePosixPath(m.name)
+                  n=str(p)
+                  if p.is_absolute() or ".." in p.parts or n in names or not n or "\\" in n:
+                      raise ValueError("Unexpected entry path "+m.name)
+                  names[n]=m
+                  if m.isfile():
+                      kinds["regular"]+=1
+                      total+=m.size
+                      groups[p.parts[0]]+=m.size
+                  elif m.isdir():
+                      kinds["directory"]+=1
+                  elif m.issym() or m.islnk():
+                      kind="symlink" if m.issym() else "hardlink"
+                      kinds[kind]+=1
+                      dest=posixpath.normpath(posixpath.join(posixpath.dirname(n),m.linkname) if m.issym() else m.linkname)
+                      if not m.linkname or m.linkname.startswith("/") or dest==".." or dest.startswith("../"):
+                          raise ValueError("Link escapes archive")
+                      links.append((kind,n,m.linkname,dest))
+                  else:
+                      raise ValueError("Unsupported tar member "+m.name)
+                  if len(names)>100000 or total>512*1024**2:
+                      raise ValueError("Archive exceeds hosted bounds")
+              esbuild=[n for n in names if n.endswith("esbuild/package.json") and n.count("/")<=2]
+              if len(esbuild)!=1:raise ValueError(f"Expected one esbuild package: {esbuild}")
+              package=json.load(tar.extractfile(names[esbuild[0]]))
+              if package.get("name")!="esbuild":raise ValueError("Unexpected package")
+              print("esbuild npm version="+str(package["version"])+" path="+esbuild[0])
+              print("first names="+repr(sorted(names)[:20]))
+              for kind,n,link,dest in links[:30]:
+                  print(f"{kind} {n} -> {link} normalized {dest}")
+              for name,size in groups.most_common(18):
+                  print(f"group {name} regular_bytes={size}")
+              regular=sorted((n,m.size) for n,m in names.items() if m.isfile())
+              for i in range(4):
+                  group=regular[len(regular)*i//4:len(regular)*(i+1)//4]
+                  print(f"quarter {i} files={len(group)} regular_bytes={sum(v for _,v in group)}")
+          print(f"stage=devtools-node-modules-hosted-verified compressed_bytes=25471299 expanded_regular_bytes={total} entries={len(names)} counts={dict(kinds)}")
+          PY
