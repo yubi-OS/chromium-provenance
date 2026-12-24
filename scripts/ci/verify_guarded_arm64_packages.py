@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Verify exact ARM64 release packages without publishing or extracting to SD."""
+import hashlib,json,os,re,stat,subprocess,sys,tarfile,tempfile
+from pathlib import Path
+
+OUT=Path('/srv/chromium-ci/chromium-build/src/out/arm64-release')
+VERSION='159.0.8154.112'
+LIMIT=1024**3
+TOTAL=4*1024**3
+BOOT=Path('/proc/sys/kernel/random/boot_id')
+ERRORS=Path('/sys/fs/ext4/mmcblk0p1/errors_count')
+
+def health(boot):
+    if BOOT.read_text().strip()!=boot or ERRORS.read_text().strip()!='0':raise ValueError('Host or filesystem state changed')
+def regular(p,dev):
+    s=p.lstat()
+    if not stat.S_ISREG(s.st_mode) or s.st_dev!=dev or s.st_uid!=os.getuid() or p.resolve()!=p or s.st_nlink!=1:
+        raise ValueError('Unexpected package or receipt file '+str(p))
+    return s
+def hashfile(p,dev):
+    regular(p,dev)
+    with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+def cmd(a):return subprocess.check_output(a,text=True,timeout=30).strip()
+def unique(out,pattern,dev):
+    files=sorted(out.glob(pattern))
+    if len(files)!=1:raise ValueError('Expected exactly one package matching '+pattern)
+    s=regular(files[0],dev)
+    if not 0<s.st_size<=LIMIT:raise ValueError('Unexpected package size')
+    return files[0]
+def name_ok(n):
+    # Accept only the expected inner file, not an arbitrary archive path.
+    n=n.removeprefix('./').lstrip('/')
+    return n == 'opt/antimony/chrome'
+def read_n(f,n):
+    b=f.read(n)
+    if len(b)!=n:raise ValueError('Short package payload')
+    return b
+def transfer(f,n,out=None):
+    if n<0 or n>TOTAL:raise ValueError('Package payload too large')
+    while n:
+        b=read_n(f,min(n,262144));n-=len(b)
+        if out is not None and out.write(b)!=len(b):raise IOError('Short scratch write')
+def inner_deb(p,target):
+    proc=subprocess.Popen(['/usr/bin/dpkg-deb','--fsys-tarfile',str(p)],stdout=subprocess.PIPE)
+    count=0;total=0
+    try:
+        with tarfile.open(fileobj=proc.stdout,mode='r|*') as tar:
+            for m in tar:
+                total+=m.size
+                if total>TOTAL:raise ValueError('DEB expansion exceeds bound')
+                if name_ok(m.name):
+                    if not m.isfile() or not 20<=m.size<=LIMIT or count:raise ValueError('Ambiguous inner chrome in DEB')
+                    with tar.extractfile(m) as f,target.open('xb') as o:transfer(f,m.size,o)
+                    count+=1
+        # Consume remainder to allow upstream decompressor to finish.
+        while proc.stdout.read(262144):pass
+        if proc.wait(timeout=30)!=0 or count!=1:raise ValueError('DEB inner chrome verification failed')
+    finally:
+        if proc.poll() is None:proc.kill();proc.wait()
+        proc.stdout.close()
+def inner_rpm(p,target):
+    proc=subprocess.Popen(['/usr/bin/rpm2cpio',str(p)],stdout=subprocess.PIPE)
+    f=proc.stdout;total=0;count=0;entries=0
+    try:
+        while True:
+            head=read_n(f,110)
+            if head[:6] not in (b'070701',b'070702'):raise ValueError('Invalid RPM cpio header')
+            vals=[int(head[i:i+8],16) for i in range(6,110,8)]
+            mode,size,namesize=vals[1],vals[6],vals[11]
+            if not 1<=namesize<=8192:raise ValueError('Invalid cpio name length')
+            raw=read_n(f,namesize)
+            if raw[-1:]!=b'\0':raise ValueError('Malformed cpio name')
+            name=raw[:-1].decode('utf-8','strict')
+            read_n(f,(-110-namesize)%4)
+            if name=='TRAILER!!!':
+                if size!=0:raise ValueError('Nonempty cpio trailer')
+                break
+            total+=size;entries+=1
+            if total>TOTAL or entries>500000:raise ValueError('RPM expansion exceeds bound')
+            if name_ok(name):
+                if not stat.S_ISREG(mode) or not 20<=size<=LIMIT or count:raise ValueError('Ambiguous inner chrome in RPM')
+                with target.open('xb') as o:transfer(f,size,o)
+                count+=1
+            else:transfer(f,size)
+            read_n(f,(-size)%4)
+        while f.read(262144):pass
+        if proc.wait(timeout=30)!=0 or count!=1:raise ValueError('RPM inner chrome verification failed')
+    finally:
+        if proc.poll() is None:proc.kill();proc.wait()
+        f.close()
+def check_elf(path):
+    with path.open('rb') as f:h=f.read(20)
+    if len(h)!=20 or h[:6]!=b'\x7fELF\x02\x01' or int.from_bytes(h[18:20],'little')!=183:raise ValueError('Inner chrome not ARM64')
+    if re.search(r'\s\.symtab\s',cmd(['/usr/bin/readelf','-SW',str(path)])):
+        raise ValueError('Inner chrome still has .symtab')
+    with path.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+def main(out,boot):
+    if out!=OUT or out.resolve()!=out:raise ValueError('Wrong release output')
+    dev=out.stat().st_dev
+    health(boot)
+    owner=out/'.antimony-arm64-release-owner.json';proof=out/'.antimony-arm64-gn-verified.json'
+    for p in (owner,proof):regular(p,dev)
+    plan=json.loads(owner.read_text());gn=json.loads(proof.read_text())
+    if plan['target']!='chrome-release' or plan['version']!=VERSION or gn['plan_sha256']!=hashfile(owner,dev):raise ValueError('Release plan or GN receipt differs')
+    d=unique(out,'antimony-stable_'+VERSION+'-1_arm64.deb',dev);r=unique(out,'antimony-stable-'+VERSION+'-1.aarch64.rpm',dev)
+    deb={k:cmd(['/usr/bin/dpkg-deb','-f',str(d),k]) for k in ('Package','Version','Architecture')}
+    if deb['Package'] != 'antimony-stable' or deb['Version'] != VERSION+'-1' or deb['Architecture']!='arm64':raise ValueError('DEB metadata differs')
+    fields=cmd(['/usr/bin/rpm','-qp','--qf','%{NAME}\t%{VERSION}\t%{RELEASE}\t%{ARCH}',str(r)]).split('\t')
+    if len(fields)!=4 or fields[0] != 'antimony-stable' or fields[1]!=VERSION or fields[2]!='1' or fields[3]!='aarch64':raise ValueError('RPM metadata differs')
+    bpath=out/'.antimony-arm64-release-build-complete.json';regular(bpath,dev);built=json.loads(bpath.read_text())
+    if built.get('plan_sha256')!=hashfile(owner,dev) or built.get('gn_receipt_sha256')!=hashfile(proof,dev) or set(built.get('packages',{}))!={d.name,r.name}:
+        raise ValueError('Verified build completion receipt missing or differs')
+    result={'plan_sha256':hashfile(owner,dev),'gn_receipt_sha256':hashfile(proof,dev),'build_receipt_sha256':hashfile(bpath,dev),'version':VERSION,'packages':{}}
+    with tempfile.TemporaryDirectory(dir='/dev/shm',prefix='antimony-package-verify-') as td:
+        td=Path(td)
+        for p,fn,meta in ((d,inner_deb,deb),(r,inner_rpm,dict(zip(['name','version','release','arch'],fields)))):
+            health(boot)
+            before=hashfile(p,dev);tmp=td/('chrome-'+p.suffix[1:])
+            if built['packages'][p.name]!={'sha256':before,'bytes':p.stat().st_size}:raise ValueError('Package differs from build completion receipt')
+            fn(p,tmp);inner=check_elf(tmp)
+            if hashfile(p,dev)!=before:raise ValueError('Package changed while verifying')
+            result['packages'][p.name]={'sha256':before,'bytes':p.stat().st_size,'metadata':meta,'inner_chrome_sha256':inner}
+            tmp.unlink()
+    health(boot)
+    data=(json.dumps(result,sort_keys=True,separators=(',',':'))+'\n').encode()
+    receipt=out/'.antimony-arm64-packages-verified.json'
+    if os.path.lexists(receipt):
+        regular(receipt,dev)
+        if receipt.read_bytes()!=data:raise ValueError('Existing package receipt differs; preserved')
+    else:
+        with receipt.open('xb') as f:f.write(data);f.flush();os.fsync(f.fileno())
+    print('stage=arm64-release-packages-verified '+json.dumps(result,sort_keys=True),flush=True)
+if __name__=='__main__':
+    main(Path(sys.argv[1]),sys.argv[2])
