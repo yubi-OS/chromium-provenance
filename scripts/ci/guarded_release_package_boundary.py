@@ -95,6 +95,20 @@ def base(out, dev):
                 or record.get('new_node_sha256') != '3e53e5ff5eaa922f1b4308312d50da9091db62d40b87716ad36c60b347e7f984'):
             raise ValueError('Node transition evidence differs')
         result['node_transition_sha256'] = digest(transition, dev)
+        if result['node_transition_sha256'] != 'd82e66db41453c13af83055c6b87db8547e93dd4c5345af54bcf7734f41835a4':
+            raise ValueError('Prior Node transition receipt differs')
+        pinned = out / '.antimony-arm64-release-pinned-node-transition.json'
+        record = load(pinned, dev)
+        if (record.get('original_plan_sha256') != result['plan_sha256']
+                or record.get('gn_receipt_sha256') != result['gn_receipt_sha256']
+                or record.get('previous_transition_sha256') != result['node_transition_sha256']
+                or record.get('old_node_sha256') != 'bb1497bdf93ca44251a2eaaff4fd128d3950b2ca433deba0ad9e16fbd7f24ed5'
+                or record.get('previous_node_sha256') != '3e53e5ff5eaa922f1b4308312d50da9091db62d40b87716ad36c60b347e7f984'
+                or record.get('new_node_sha256') != '1d85dcfd413b46869a6b34072bdb91e429df128bf8c3381d2dbd57b0f29da225'):
+            raise ValueError('Pinned Node transition evidence differs')
+        result['pinned_node_transition_sha256'] = digest(pinned, dev)
+    elif os.path.lexists(out / '.antimony-arm64-release-pinned-node-transition.json'):
+        raise ValueError('Missing prior Node transition evidence')
     return result
 
 
