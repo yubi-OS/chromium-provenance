@@ -1,0 +1,38 @@
+name: Chromium hosted official ARM64 Node inventory
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: chromium-hosted-official-node-inventory
+  cancel-in-progress: false
+jobs:
+  inventory:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify official Node v24.19.0 ARM64 release archive and exact executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "${RUNNER_TEMP:?}/chromium-node-official.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          archive="$work/node.tar.xz"
+          # Node.js release page published signed SHA256 list; pin exact archive.
+          sha=01443c1e1a29e531ccad5a46fefa6df490d2189c49f7955904aecdbb0fe86fdc
+          timeout --kill-after=3s 90s curl --fail --silent --show-error --location --max-redirs 2 --proto '=https' --proto-redir '=https' --max-filesize 67108864 -o "$archive" https://nodejs.org/dist/v24.19.0/node-v24.19.0-linux-arm64.tar.xz
+          printf '%s  %s\n' "$sha" "$archive" | sha256sum -c -
+          python3 -I -B - "$archive" <<'PY'
+          import hashlib,sys,tarfile
+          from pathlib import Path
+          a=Path(sys.argv[1])
+          with tarfile.open(a,"r:xz") as t:
+              m=t.getmember("node-v24.19.0-linux-arm64/bin/node")
+              if not m.isfile() or m.size>180*1024**2:raise ValueError("Unexpected official Node binary")
+              with t.extractfile(m) as f:
+                  head=f.read(20)
+                  if head[:6]!=b"\x7fELF\x02\x01" or int.from_bytes(head[18:20],"little")!=183:raise ValueError("Not native ARM64")
+                  h=hashlib.sha256(head)
+                  for b in iter(lambda:f.read(262144),b""):h.update(b)
+              print(f"stage=official-node-hosted-verified archive_bytes={a.stat().st_size} executable_bytes={m.size} executable_sha256={h.hexdigest()} version=v24.19.0")
+          PY
