@@ -74,8 +74,54 @@ owner=out/'.antimony-arm64-release-owner.json'
 if not os.path.lexists(owner):
     if phase!='configure' or any(out.iterdir()):raise ValueError('Existing unowned build output preserved')
     if shutil.disk_usage(out).free<100*1024**3:raise ValueError('Insufficient initial release space')
-preserved(owner,data);preserved(out/'args.gn',(w/'args.gn').read_bytes())
-print('stage=arm64-release-plan-verified sha256='+hashlib.sha256(data).hexdigest())
+# Keep the original GN owner immutable. The one approved runtime repair
+# changes only host/node's measured digest; record this exact transition.
+old_node='bb1497bdf93ca44251a2eaaff4fd128d3950b2ca433deba0ad9e16fbd7f24ed5'
+new_node='3e53e5ff5eaa922f1b4308312d50da9091db62d40b87716ad36c60b347e7f984'
+original_plan='9611b8f3f72d1d0c84eba176394bb547939643ad803fe514e1bd962627d67063'
+original_gn='3cc62be35e2ccd314a643c147c1dd4dfecd88afe1e7c6e9b1e019a7d190c7a28'
+transition=out/'.antimony-arm64-release-node-transition.json'
+if os.path.lexists(owner):
+    reg(owner)
+    stored=owner.read_bytes()
+    if stored!=data:
+        if phase=='configure' or hashlib.sha256(stored).hexdigest()!=original_plan:
+            raise ValueError('Existing different release owner preserved')
+        before=json.loads(stored)
+        if before['toolchain']['hashes'].get('host/node')!=old_node or plan['toolchain']['hashes'].get('host/node')!=new_node:
+            raise ValueError('Node transition does not match approved exact hashes')
+        normalized=json.loads(data)
+        normalized['toolchain']['hashes']['host/node']=old_node
+        if normalized!=before:
+            raise ValueError('Release plan differs beyond the single exact Node runtime change')
+        gn=out/'.antimony-arm64-gn-verified.json'
+        reg(gn)
+        if sha(gn)!=original_gn or json.loads(gn.read_bytes())['plan_sha256']!=original_plan:
+            raise ValueError('Original GN receipt differs')
+        src=out.parents[1]
+        node=src/'third_party/node/linux/node-linux-x64/bin/node'
+        native=src/'third_party/node/linux/node-linux-arm64/bin/node'
+        backup=node.with_name('node.antimony-original-ubuntu-v24.19.0')
+        if not node.is_symlink() or node.resolve(strict=True)!=native or sha(native)!=new_node:
+            raise ValueError('Verified official Node alias differs')
+        if not backup.is_symlink() or backup.resolve(strict=True)!=pathlib.Path('/usr/bin/node') or sha(backup)!=old_node:
+            raise ValueError('Preserved original Node alias differs')
+        preserved(out/'args.gn',(w/'args.gn').read_bytes())
+        tr={'original_plan_sha256':original_plan,'effective_plan_sha256':hashlib.sha256(data).hexdigest(),'gn_receipt_sha256':original_gn,'old_node_sha256':old_node,'new_node_sha256':new_node}
+        trdata=(json.dumps(tr,sort_keys=True,separators=(',',':'))+'\n').encode()
+        if os.path.lexists(transition):
+            reg(transition)
+            if transition.read_bytes()!=trdata:raise ValueError('Existing Node transition receipt differs; preserved')
+        else:
+            if phase!='build':raise ValueError('Missing Node transition receipt; resume build first')
+            with transition.open('xb') as f:f.write(trdata);f.flush();os.fsync(f.fileno())
+        print('stage=arm64-release-node-transition-verified receipt_sha256='+hashlib.sha256(trdata).hexdigest()+' effective_plan_sha256='+tr['effective_plan_sha256'])
+    else:
+        if os.path.lexists(transition):raise ValueError('Unexpected transition on unchanged owner plan')
+else:
+    preserved(owner,data)
+preserved(out/'args.gn',(w/'args.gn').read_bytes())
+print('stage=arm64-release-plan-verified sha256='+sha(owner))
 PY
 health
 owned_dir "$src/build/config"
