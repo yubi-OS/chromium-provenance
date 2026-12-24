@@ -1,0 +1,79 @@
+name: Chromium guarded native Node TypeScript diagnostic
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: chromium-high-mem
+  cancel-in-progress: false
+jobs:
+  diagnose:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 4
+    steps:
+      - name: Test native TypeScript execution without modifying source or build output
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          test "$ACTUAL_RUNNER" = ubuntu
+          test "$(uname -m)" = aarch64
+          root=$(realpath -e -- /mnt/extended/chromium-build)
+          test "$root" = /srv/chromium-ci/chromium-build
+          src="$root/src"
+          out="$src/out/arm64-release"
+          dt="$src/third_party/devtools-frontend/src"
+          test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$out")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+          test "$(git -C "$src" rev-parse HEAD)" = 320e043c27115e490236803d38a3bac84239eff5
+          test "$(git -C "$dt" rev-parse HEAD)" = 40da9a2f224cd64c35cc55d804891e70885339ba
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          boot=$(cat /proc/sys/kernel/random/boot_id)
+          printf '%s boot=%s stage=node-type-preflight\n' "$(date -u +%FT%TZ)" "$boot"
+          node="$src/third_party/node/linux/node-linux-x64/bin/node"
+          test -x "$node"
+          file -L "$node"
+          printf 'node-path=%s\n' "$(realpath -e -- "$node")"
+          sha256sum "$(realpath -e -- "$node")"
+          env -u NODE_OPTIONS "$node" -p 'JSON.stringify({version:process.version,typescript:process.features.typescript ?? null,stripAllowed:process.allowedNodeEnvironmentFlags.has("--experimental-strip-types"),amaro:process.config.variables.node_use_amaro ?? null,versionsAmaro:process.versions.amaro ?? null})'
+          env -u NODE_OPTIONS "$node" --help | grep -Ei 'strip.types|transform.types' || true
+          if test -n "${NODE_OPTIONS:-}"; then
+            printf 'NODE_OPTIONS_present=true no_strip=%s\n' "$(case "$NODE_OPTIONS" in *--no-experimental-strip-types*) echo true;; *) echo false;; esac)"
+          fi
+          work=$(mktemp -d /dev/shm/chromium-node-types.XXXXXXXX)
+          trap 'rm -rf -- "$work"' EXIT
+          printf 'const x: number = 7; console.log("typed-smoke", x);\n' > "$work/smoke.ts"
+          mkdir "$work/default" "$work/flag"
+          probe() {
+            label=$1; shift
+            set +e
+            timeout --kill-after=3s 30s "$@" > "$work/$label.txt" 2>&1
+            rc=$?
+            set -e
+            printf 'stage=node-type-test name=%s rc=%s\n' "$label" "$rc"
+            head -c 4096 "$work/$label.txt"; printf '\n'
+          }
+          probe clean env -u NODE_OPTIONS "$node" "$work/smoke.ts"
+          probe explicit env -u NODE_OPTIONS "$node" --experimental-strip-types "$work/smoke.ts"
+          input="$out/gen/third_party/devtools-frontend/src/front_end/generated/browser_protocol.json"
+          test -f "$input" && test ! -L "$input"
+          test "$(stat -c %s "$input")" -le 16777216
+          py="$src/third_party/cpython3/host/bin/python3"
+          generator="$dt/scripts/build/generate_protocol_typescript.py"
+          cd "$out"
+          probe generator-default env -u NODE_OPTIONS "$py" -B "$generator" --output-dir "$work/default" "$input"
+          probe generator-flag env NODE_OPTIONS=--experimental-strip-types "$py" -B "$generator" --output-dir "$work/flag" "$input"
+          for d in default flag; do
+            for n in protocol.ts protocol-mapping.d.ts protocol-proxy-api.d.ts; do
+              if test -f "$work/$d/$n"; then printf 'generated %s/%s ' "$d" "$n"; sha256sum "$work/$d/$n"; fi
+            done
+          done
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          printf '%s boot=%s stage=node-type-postflight\n' "$(date -u +%FT%TZ)" "$boot"
