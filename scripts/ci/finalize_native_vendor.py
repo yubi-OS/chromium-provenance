@@ -174,16 +174,30 @@ def main(root,lockpath,mappath,boot):
     targets={rust/'.cargo/config.toml':root_config,lib/'.cargo/config.toml':lib_config,home/'config.toml':home_config}
     if os.path.lexists(vlink):
         if not vlink.is_symlink() or os.readlink(vlink)!=str(vendor) or vlink.resolve()!=vendor:raise ValueError('Existing vendor path differs')
-    for p,data in targets.items():
-        if os.path.lexists(p.parent):realdir(p.parent,dev);checked_config(p,data,dev)
-    if prior and {str(path):hashlib.sha256(data).hexdigest() for path,data in targets.items()}!=prior.get('config_hashes'):
-        raise ValueError('Offline config differs from prior closure; preserve files')
-    # All inputs checked first; only create exact previously absent paths.
-    health(boot)
-    if not os.path.lexists(vlink):os.symlink(str(vendor),vlink)
-    for p,data in targets.items():
-        if not os.path.lexists(p.parent):p.parent.mkdir(mode=0o755)
-        realdir(p.parent,dev);put(p,data,dev)
+    if prior:
+        # On this exact reboot, Rust's build has hardlinked parts of the source
+        # tree. These three known offline configs must still exist and exactly
+        # match both the rendered bytes and prior trusted receipt. Read them
+        # without following symlinks or ever writing to linked config inodes.
+        if {str(path):hashlib.sha256(data).hexdigest() for path,data in targets.items()}!=prior.get('config_hashes'):
+            raise ValueError('Offline config differs from prior closure; preserve files')
+        if not os.path.lexists(vlink):raise ValueError('Previously verified vendor link missing')
+        cfg_metrics={'files':0,'hardlinked':0}
+        for p,data in targets.items():
+            realdir(p.parent,dev)
+            if immutable_stdlib_read(p,dev,rust,cfg_metrics)!=data:
+                raise ValueError('Existing offline config differs, preserved: '+str(p))
+        health(boot)
+        print('stage=native-existing-offline-configs-verified '+json.dumps(cfg_metrics),flush=True)
+    else:
+        for p,data in targets.items():
+            if os.path.lexists(p.parent):realdir(p.parent,dev);checked_config(p,data,dev)
+        # All inputs checked first; only create exact previously absent paths.
+        health(boot)
+        if not os.path.lexists(vlink):os.symlink(str(vendor),vlink)
+        for p,data in targets.items():
+            if not os.path.lexists(p.parent):p.parent.mkdir(mode=0o755)
+            realdir(p.parent,dev);put(p,data,dev)
     cfg={str(path):hashlib.sha256(data).hexdigest() for path,data in targets.items()}
     report={'boot':boot,'map_sha256':MAP,'lock_sha256':LOCK,'vendor':str(vendor),'packages':len(packages),'library_packages':len(library_packages),'completion_receipts':evidence,'package_checksum_index_sha256':hashlib.sha256(json.dumps(hashes,sort_keys=True,separators=(',',':')).encode()).hexdigest(),'library_checksum_index_sha256':hashlib.sha256(json.dumps(library_hashes,sort_keys=True,separators=(',',':')).encode()).hexdigest(),'config_hashes':cfg}
     health(boot)
