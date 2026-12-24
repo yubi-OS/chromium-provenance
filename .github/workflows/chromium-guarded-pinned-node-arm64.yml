@@ -1,0 +1,119 @@
+name: Chromium guarded pinned native Node handoff v24.12.0
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: Exact pinned Node handoff phase
+        required: true
+        type: choice
+        options: [first, second, promote]
+permissions:
+  contents: read
+concurrency:
+  group: chromium-high-mem
+  cancel-in-progress: false
+jobs:
+  stage:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Bounded stage and exact DevTools generator handoff
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: ${{ inputs.phase }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          umask 022
+          test "$ACTUAL_RUNNER" = ubuntu
+          test "$(uname -m)" = aarch64
+          root=$(realpath -e -- /mnt/extended/chromium-build)
+          test "$root" = /srv/chromium-ci/chromium-build
+          src="$root/src"
+          out="$src/out/arm64-release"
+          npm="$src/third_party/node"
+          dt="$src/third_party/devtools-frontend/src"
+          medium='/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          for p in "$src" "$out" "$npm" "$npm/linux" "$dt"; do
+            test "$(realpath -e -- "$p")" = "$p"
+            test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$p")" = "$medium"
+            test "$(stat -c %u -- "$p")" = "$(id -u)"
+          done
+          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+          test "$(git -C "$src" rev-parse HEAD)" = 320e043c27115e490236803d38a3bac84239eff5
+          test "$(git -C "$dt" rev-parse HEAD)" = 40da9a2f224cd64c35cc55d804891e70885339ba
+          printf '%s  %s\n' 3cc62be35e2ccd314a643c147c1dd4dfecd88afe1e7c6e9b1e019a7d190c7a28 "$out/.antimony-arm64-gn-verified.json" | sha256sum -c -
+          printf '%s  %s\n' d82e66db41453c13af83055c6b87db8547e93dd4c5345af54bcf7734f41835a4 "$out/.antimony-arm64-release-node-transition.json" | sha256sum -c -
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          boot=$(cat /proc/sys/kernel/random/boot_id)
+          printf '%s boot=%s phase=%s stage=official-node-preflight\n' "$(date -u +%FT%TZ)" "$boot" "$PHASE"
+          work=$(mktemp -d /dev/shm/chromium-official-node.XXXXXXXX)
+          trap 'rm -rf -- "$work"' EXIT
+          helper="$GITHUB_WORKSPACE/scripts/ci/guarded_pinned_node_arm64.py"
+          case "$PHASE" in
+            first|second)
+              archive="$work/node.tar.xz"
+              timeout --kill-after=3s 90s curl --fail --silent --show-error --location --max-redirs 2 --proto '=https' --proto-redir '=https' --max-filesize 29724424 -o "$archive" https://nodejs.org/dist/v24.12.0/node-v24.12.0-linux-arm64.tar.xz
+              printf '%s  %s\n' a06d42807fb500f7459e5f3fa6cb431447352826ee6f07e14adfeec58a1b3210 "$archive" | sha256sum -c -
+              timeout --kill-after=10s 240s nice -n 19 ionice -c3 python3 -I -B "$helper" "$PHASE" "$npm" "$archive"
+              ;;
+            promote)
+              native="$npm/linux/node-linux-arm64-v24.12.0/bin/node"
+              printf '%s  %s\n' 1d85dcfd413b46869a6b34072bdb91e429df128bf8c3381d2dbd57b0f29da225 "$native" | sha256sum -c -
+              file -L "$native" | grep -F 'ARM aarch64'
+              test "$("$native" --version)" = v24.12.0
+              env -u NODE_OPTIONS "$native" -e 'if (!process.features.typescript) throw Error("TypeScript unsupported"); if(typeof require("node:module").registerHooks!=="function") throw Error("module hooks unsupported"); console.log("stage=official-node-types-enabled",process.features.typescript)'
+              printf 'const x: number = 7; if(x!==7) throw Error("typed test");console.log("stage=official-node-typed-smoke");\n' > "$work/smoke.ts"
+              env -u NODE_OPTIONS "$native" "$work/smoke.ts"
+              for p in third_party/node/check_version.py third_party/node/check_version.js third_party/node/update_node_binaries; do
+                test "$(git -C "$src" hash-object --no-filters "$p")" = "$(git -C "$src" rev-parse "HEAD:$p")"
+              done
+              env -u NODE_OPTIONS "$native" "$npm/check_version.js" --expected_version_file "$npm/update_node_binaries"
+              echo 'stage=pinned-node-exact-version-check'
+              for p in scripts/build/generate_protocol_typescript.py scripts/protocol_typescript/protocol_dts_generator.ts scripts/node_modules_hook.mjs third_party/node/node.py; do
+                test "$(git -C "$dt" hash-object --no-filters "$p")" = "$(git -C "$dt" rev-parse "HEAD:$p")"
+              done
+              input="$out/gen/third_party/devtools-frontend/src/front_end/generated/browser_protocol.json"
+              test -f "$input" && test ! -L "$input"
+              test "$(stat -c %s "$input")" -le 16777216
+              mkdir "$work/official" "$work/alias"
+              cd "$out"
+              NODE_PATH="$dt/node_modules" NODE_OPTIONS="--import file://$dt/scripts/node_modules_hook.mjs" "$native" "$dt/scripts/protocol_typescript/protocol_dts_generator.ts" --output-dir "$work/official" "$input"
+              for n in protocol.ts protocol-mapping.d.ts protocol-proxy-api.d.ts; do test -s "$work/official/$n"; done
+              echo 'stage=official-node-exact-generator-smoke'
+              python3 -I -B "$helper" promote "$npm"
+              # The old alias is retained. On a failed actual wrapper smoke,
+              # revert only the verified build alias, never the system Node.
+              py="$src/third_party/cpython3/host/bin/python3"
+              if ! env -u NODE_OPTIONS "$py" -B "$dt/scripts/build/generate_protocol_typescript.py" --output-dir "$work/alias" "$input"; then
+                python3 -I -B "$helper" rollback "$npm"
+                exit 1
+              fi
+              for n in protocol.ts protocol-mapping.d.ts protocol-proxy-api.d.ts; do
+                if ! cmp -s "$work/official/$n" "$work/alias/$n"; then
+                  python3 -I -B "$helper" rollback "$npm"
+                  exit 1
+                fi
+                sha256sum "$work/alias/$n"
+              done
+              if ! env -u NODE_OPTIONS "$py" -B "$npm/check_version.py" --expected_version_file "$npm/update_node_binaries" --out_file "$work/check_version_result.txt"; then
+                python3 -I -B "$helper" rollback "$npm"
+                exit 1
+              fi
+              test -f "$work/check_version_result.txt"
+              echo 'stage=pinned-node-version-and-wrapper-verified'
+              ;;
+            *) exit 2;;
+          esac
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          printf '%s boot=%s phase=%s stage=official-node-postflight\n' "$(date -u +%FT%TZ)" "$boot" "$PHASE"
