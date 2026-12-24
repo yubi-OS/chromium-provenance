@@ -1,0 +1,65 @@
+name: Chromium guarded packaging prerequisite inventory
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: chromium-high-mem
+  cancel-in-progress: false
+jobs:
+  inventory:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 5
+    steps:
+      - name: Read only missing packager tools and exact signed Ubuntu APT candidate plan
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$ACTUAL_RUNNER" = ubuntu
+          test "$(dpkg --print-architecture)" = arm64
+          device='/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          for dir in / /usr /usr/bin /var/lib/dpkg /var/lib/apt /srv/chromium-ci/chromium-build; do
+            test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$dir")" = "$device"
+          done
+          boot=$(cat /proc/sys/kernel/random/boot_id)
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          printf '%s boot=%s stage=package-prereq-inventory-preflight\n' "$(date -u +%FT%TZ)" "$boot"
+          for tool in fakeroot dpkg dpkg-deb xz ar rpmbuild rpm rpm2cpio readelf; do
+            if path=$(command -v "$tool"); then printf 'stage=packager-tool name=%s path=%s\n' "$tool" "$path"; else printf 'stage=packager-tool-missing name=%s\n' "$tool"; fi
+          done
+          if test -x /usr/lib/rpm/find-requires; then echo 'stage=rpm-find-requires-present'; else echo 'stage=rpm-find-requires-missing'; fi
+          export LC_ALL=C
+          apt_opts=(-o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= -o DPkg::Lock::Timeout=0 --no-install-recommends --no-remove --no-upgrade)
+          plan=$(timeout 45s apt-get "${apt_opts[@]}" --simulate install fakeroot rpm rpm2cpio)
+          printf '%s\n' "$plan"
+          python3 -I -B - "$plan" <<'PY'
+          import re,sys,subprocess
+          lines=sys.argv[1].splitlines()
+          total=[re.fullmatch(r'0 upgraded, (\d+) newly installed, 0 to remove and \d+ not upgraded\.',l) for l in lines]
+          total=[m for m in total if m]
+          if len(total)!=1 or any(l.startswith(('Remv ','Purg ')) for l in lines):raise SystemExit('APT plan contains upgrade/removal')
+          selected=[]
+          for l in lines:
+              if not l.startswith('Inst '):continue
+              m=re.fullmatch(r'Inst ([a-z0-9+.-]+) \(([^ ]+) Ubuntu:26\.10/stonking(?:-updates(?:, Ubuntu:26\.10/stonking-security)?)? \[(arm64|all)\]\)',l)
+              if not m:raise SystemExit('Unexpected source/version/architecture')
+              name,ver,arch=m.groups(); selected.append(f'{name}={ver}')
+          if len(selected)!=int(total[0][1]) or len(set(selected))!=len(selected):raise SystemExit('APT plan count differs')
+          compressed=expanded=0
+          for entry in sorted(selected):
+              out=subprocess.check_output(['apt-cache','-o','Dir::Cache::pkgcache=','-o','Dir::Cache::srcpkgcache=','show',entry],text=True,timeout=8)
+              sizes=set()
+              for stanza in out.strip().split('\n\n'):
+                  d=dict(l.split(': ',1) for l in stanza.splitlines() if ': ' in l and not l.startswith(' '))
+                  if d.get('Package')==entry.split('=',1)[0] and d.get('Version')==entry.split('=',1)[1] and d.get('Architecture') in ('arm64','all') and 'Size' in d and 'Installed-Size' in d:
+                      sizes.add((int(d['Size']),int(d['Installed-Size'])*1024))
+              if len(sizes)!=1:raise SystemExit('Ambiguous package metadata '+entry)
+              a,b=sizes.pop();compressed+=a;expanded+=b
+              print(f'stage=packager-prereq-candidate {entry} bytes={a} installed_bytes={b}',flush=True)
+          print(f'stage=packager-prereq-plan count={len(selected)} compressed_bytes={compressed} installed_bytes={expanded}',flush=True)
+          PY
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          printf '%s boot=%s stage=package-prereq-inventory-postflight\n' "$(date -u +%FT%TZ)" "$boot"
