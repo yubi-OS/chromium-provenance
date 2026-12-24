@@ -82,6 +82,19 @@ def immutable_stdlib_read(p,dev,root,metrics,limit=16*1024**2):
     if st.st_nlink>1:metrics['hardlinked']+=1
     return raw
 
+def equivalent_stdlib_config(actual,expected,library):
+    """Recognize format-only changes and the exact equivalent relative vendor path."""
+    a=tomllib.loads(actual.decode());e=tomllib.loads(expected.decode())
+    if a==e:return True
+    try:
+        source=a['source']['vendored-sources']
+        directory=source['directory']
+        if directory in ('vendor','./vendor') and (library/directory).resolve()==library/'vendor':
+            source['directory']=str(library/'vendor')
+    except (KeyError,TypeError,AttributeError):
+        return False
+    return a==e
+
 def package_check(pkg,checksum,dev,verify_all=False,verified_root=None,metrics=None):
     realdir(pkg,dev)
     reader=(lambda p,limit=16*1024**2:immutable_stdlib_read(p,dev,verified_root,metrics,limit)) if verify_all and verified_root is not None else (lambda p,limit=16*1024**2:file(p,dev,limit))
@@ -183,10 +196,20 @@ def main(root,lockpath,mappath,boot):
             raise ValueError('Offline config differs from prior closure; preserve files')
         if not os.path.lexists(vlink):raise ValueError('Previously verified vendor link missing')
         cfg_metrics={'files':0,'hardlinked':0}
+        actual_configs={}
         for p,data in targets.items():
             realdir(p.parent,dev)
-            if immutable_stdlib_read(p,dev,rust,cfg_metrics)!=data:
-                raise ValueError('Existing offline config differs, preserved: '+str(p))
+            actual=immutable_stdlib_read(p,dev,rust,cfg_metrics)
+            if actual!=data:
+                if p!=lib/'.cargo/config.toml':
+                    raise ValueError('Existing offline config differs, preserved: '+str(p))
+                parsed_actual=tomllib.loads(actual.decode())
+                parsed_expected=tomllib.loads(data.decode())
+                print('stage=native-stdlib-config-difference '+json.dumps(dict(actual_sha256=hashlib.sha256(actual).hexdigest(),expected_sha256=hashlib.sha256(data).hexdigest(),actual_sections=sorted(parsed_actual),expected_sections=sorted(parsed_expected),keys={k:sorted(v) if isinstance(v,dict) else [] for k,v in parsed_actual.items()},offline=parsed_actual.get('net',{}).get('offline') is True,registry_replacement=parsed_actual.get('source',{}).get('crates-io',{}).get('replace-with')=='vendored-sources',relative_vendor=parsed_actual.get('source',{}).get('vendored-sources',{}).get('directory') in ('vendor','./vendor'),absolute_vendor=parsed_actual.get('source',{}).get('vendored-sources',{}).get('directory')==str(stdlib))),flush=True)
+                if not equivalent_stdlib_config(actual,data,lib):
+                    raise ValueError('Existing stdlib config semantics differ; preserve file')
+                print('stage=native-stdlib-config-equivalent-verified',flush=True)
+            actual_configs[str(p)]=hashlib.sha256(actual).hexdigest()
         health(boot)
         print('stage=native-existing-offline-configs-verified '+json.dumps(cfg_metrics),flush=True)
     else:
@@ -198,7 +221,7 @@ def main(root,lockpath,mappath,boot):
         for p,data in targets.items():
             if not os.path.lexists(p.parent):p.parent.mkdir(mode=0o755)
             realdir(p.parent,dev);put(p,data,dev)
-    cfg={str(path):hashlib.sha256(data).hexdigest() for path,data in targets.items()}
+    cfg=actual_configs if prior else {str(path):hashlib.sha256(data).hexdigest() for path,data in targets.items()}
     report={'boot':boot,'map_sha256':MAP,'lock_sha256':LOCK,'vendor':str(vendor),'packages':len(packages),'library_packages':len(library_packages),'completion_receipts':evidence,'package_checksum_index_sha256':hashlib.sha256(json.dumps(hashes,sort_keys=True,separators=(',',':')).encode()).hexdigest(),'library_checksum_index_sha256':hashlib.sha256(json.dumps(library_hashes,sort_keys=True,separators=(',',':')).encode()).hexdigest(),'config_hashes':cfg}
     health(boot)
     path=owner/f'closure-{boot}.json'
