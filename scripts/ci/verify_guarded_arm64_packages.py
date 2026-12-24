@@ -111,6 +111,18 @@ def main(out,boot):
     if built.get('plan_sha256')!=hashfile(owner,dev) or built.get('gn_receipt_sha256')!=hashfile(proof,dev) or set(built.get('packages',{}))!={d.name,r.name}:
         raise ValueError('Verified build completion receipt missing or differs')
     result={'plan_sha256':hashfile(owner,dev),'gn_receipt_sha256':hashfile(proof,dev),'build_receipt_sha256':hashfile(bpath,dev),'version':VERSION,'packages':{}}
+    transition=out/'.antimony-arm64-release-node-transition.json'
+    if os.path.lexists(transition):
+        regular(transition,dev)
+        tr=json.loads(transition.read_text())
+        if (tr.get('original_plan_sha256')!=result['plan_sha256'] or tr.get('gn_receipt_sha256')!=result['gn_receipt_sha256']
+                or tr.get('old_node_sha256')!='bb1497bdf93ca44251a2eaaff4fd128d3950b2ca433deba0ad9e16fbd7f24ed5'
+                or tr.get('new_node_sha256')!='3e53e5ff5eaa922f1b4308312d50da9091db62d40b87716ad36c60b347e7f984'
+                or built.get('node_transition_sha256')!=hashfile(transition,dev)):
+            raise ValueError('Node transition receipt differs from build proof')
+        result['node_transition_sha256']=hashfile(transition,dev)
+    elif 'node_transition_sha256' in built:
+        raise ValueError('Missing Node transition evidence')
     with tempfile.TemporaryDirectory(dir='/dev/shm',prefix='antimony-package-verify-') as td:
         td=Path(td)
         for p,fn,meta in ((d,inner_deb,deb),(r,inner_rpm,dict(zip(['name','version','release','arch'],fields)))):
