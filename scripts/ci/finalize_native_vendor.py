@@ -93,6 +93,14 @@ def equivalent_stdlib_config(actual,expected,library):
             source['directory']=str(library/'vendor')
     except (KeyError,TypeError,AttributeError):
         return False
+    if a==e:return True
+    # Rust bootstrap generated this exact observed source-only leaf config.
+    # Cargo merges ancestor config tables; the missing net table inherits
+    # net.offline=true from the exact verified Rust root AND cargo-home configs.
+    # Accept no other drift; explicit false, extra keys, foreign paths, or
+    # different bytes fail. The caller verifies both ancestors before sealing.
+    if hashlib.sha256(actual).hexdigest()=='77e9219c27274120197571fd165cbe4121963b5ad3bc0b20b383c86ef0ce6c2b' and set(a)=={'source'} and e.get('net')=={'offline':True}:
+        a['net']={'offline':True}
     return a==e
 
 def package_check(pkg,checksum,dev,verify_all=False,verified_root=None,metrics=None):
@@ -211,7 +219,12 @@ def main(root,lockpath,mappath,boot):
                 print('stage=native-stdlib-config-equivalent-verified',flush=True)
             actual_configs[str(p)]=hashlib.sha256(actual).hexdigest()
         health(boot)
-        print('stage=native-existing-offline-configs-verified '+json.dumps(cfg_metrics),flush=True)
+        # These canonical bytes are separately hashed and checked above. The leaf
+        # cannot override the inherited offline setting.
+        for parent in (rust/'.cargo/config.toml',home/'config.toml'):
+            if tomllib.loads(targets[parent].decode()).get('net')!={'offline':True}:
+                raise ValueError('Exact inherited offline configuration missing')
+        print('stage=native-existing-offline-configs-verified '+json.dumps(cfg_metrics)+' inherited_offline=true',flush=True)
     else:
         for p,data in targets.items():
             if os.path.lexists(p.parent):realdir(p.parent,dev);checked_config(p,data,dev)
