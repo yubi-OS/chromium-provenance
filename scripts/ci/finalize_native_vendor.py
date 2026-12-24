@@ -7,6 +7,9 @@ LOCK='4000d7af1adbb8a43261474f93ad410aa42719a1cc9c2149a5c04e55aa6ca3f2'
 MAP='b8c2e53af37da2e0320fa709b00381dee62f9f91df201f9f8026c64b366f255f'
 STDLIB_LOCK_BLOB='bd63144008d6cc93567f6b9ef4ff5d9194d77978'
 CARGO_TEMPLATE_BLOB='93b0d1164f1a12bb621bfcb94233555875e1b3aa'
+REVALIDATION_BOOT='11e10278-b2e8-454b-ad75-331d7b319ac4'
+PRIOR_BOOT='371184c5-8d60-4a26-ad83-a1d43bd74c15'
+PRIOR_CLOSURE_SHA='431ccd1b8199b98779a8fbfd0f0a3b3cbefb19c50d5fcb5659b82abfaecaa017'
 BOOT=Path('/proc/sys/kernel/random/boot_id')
 ERRORS=Path('/sys/fs/ext4/mmcblk0p1/errors_count')
 
@@ -61,9 +64,28 @@ def config(directory,include_git=True):
     rendered='[source.crates-io]\nreplace-with = "vendored-sources"\n\n'+git+'[source.vendored-sources]\ndirectory = '+json.dumps(str(directory))+'\n\n[net]\noffline = true\n'
     tomllib.loads(rendered)
     return rendered.encode()
-def package_check(pkg,checksum,dev,verify_all=False):
+def immutable_stdlib_read(p,dev,root,metrics,limit=16*1024**2):
+    """Hash-only path for a previously sealed stdlib tree, never modify files."""
+    if not p.is_relative_to(root) or p==root or p.resolve()!=p:
+        raise ValueError('Unexpected stdlib path '+str(p))
+    st=p.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_dev!=dev or st.st_nlink<1 or st.st_size>limit:
+        raise ValueError('Unexpected stdlib file metadata: '+str(p))
+    def identity(s):
+        return (s.st_dev,s.st_ino,s.st_mode,s.st_uid,s.st_gid,s.st_size,s.st_nlink,s.st_mtime_ns,s.st_ctime_ns)
+    with os.fdopen(os.open(p,os.O_RDONLY|os.O_NOFOLLOW),'rb') as f:
+        if identity(os.fstat(f.fileno()))!=identity(st):raise ValueError('Stdlib file changed before read')
+        raw=f.read(limit+1)
+        if identity(os.fstat(f.fileno()))!=identity(st) or identity(p.lstat())!=identity(st):raise ValueError('Stdlib file changed during read')
+    if len(raw)!=st.st_size:raise ValueError('Stdlib file byte count changed')
+    metrics['files']+=1
+    if st.st_nlink>1:metrics['hardlinked']+=1
+    return raw
+
+def package_check(pkg,checksum,dev,verify_all=False,verified_root=None,metrics=None):
     realdir(pkg,dev)
-    raw=file(pkg/'.cargo-checksum.json',dev)
+    reader=(lambda p,limit=16*1024**2:immutable_stdlib_read(p,dev,verified_root,metrics,limit)) if verify_all and verified_root is not None else (lambda p,limit=16*1024**2:file(p,dev,limit))
+    raw=reader(pkg/'.cargo-checksum.json')
     c=json.loads(raw)
     if c.get('package','missing')!=checksum or not isinstance(c.get('files'),dict) or 'Cargo.toml' not in c['files']:raise ValueError('Cargo package checksum differs: '+str(pkg))
     if verify_all:
@@ -74,7 +96,7 @@ def package_check(pkg,checksum,dev,verify_all=False):
                 f=Path(directory)/name
                 if f==pkg/'.cargo-checksum.json':continue
                 rel=f.relative_to(pkg).as_posix()
-                if rel not in c['files'] or hashlib.sha256(file(f,dev,128*1024**2)).hexdigest()!=c['files'][rel]:raise ValueError('Library crate file differs: '+str(f))
+                if rel not in c['files'] or hashlib.sha256(reader(f,128*1024**2)).hexdigest()!=c['files'][rel]:raise ValueError('Library crate file differs: '+str(f))
                 seen.add(rel)
         if seen!=set(c['files']):raise ValueError('Library crate inventory differs')
     return hashlib.sha256(raw).hexdigest()
@@ -120,7 +142,23 @@ def main(root,lockpath,mappath,boot):
     if blob(liblock)!=STDLIB_LOCK_BLOB:raise ValueError('Rust stdlib Cargo lock differs')
     library_packages={f"{p['name']}-{p['version']}":p['checksum'] for p in tomllib.loads(liblock.decode())['package'] if p.get('source')=='registry+https://github.com/rust-lang/crates.io-index'}
     if len(library_packages)!=31 or {p.name for p in stdlib.iterdir()}!=set(library_packages):raise ValueError('Stdlib package closure differs')
-    library_hashes={n:package_check(stdlib/n,h,dev,True) for n,h in sorted(library_packages.items())}
+    prior=None;metrics={'files':0,'hardlinked':0}
+    if boot==REVALIDATION_BOOT:
+        raw_prior=file(owner/f'closure-{PRIOR_BOOT}.json',dev)
+        if hashlib.sha256(raw_prior).hexdigest()!=PRIOR_CLOSURE_SHA:raise ValueError('Previously verified closure bytes differ')
+        prior=json.loads(raw_prior)
+        if prior.get('boot')!=PRIOR_BOOT or prior.get('lock_sha256')!=LOCK or prior.get('map_sha256')!=MAP or prior.get('vendor')!=str(vendor) or prior.get('packages')!=1623 or prior.get('library_packages')!=31:
+            raise ValueError('Previous closure identity differs')
+    # The prior authenticated receipt binds the per-package checksum JSON bytes.
+    # Verify every stdlib-file hash and exact inventory, then compare the entire
+    # checksum index against that receipt before authorizing any config/receipt.
+    library_hashes={n:package_check(stdlib/n,h,dev,True,stdlib if prior else None,metrics) for n,h in sorted(library_packages.items())}
+    if prior:
+        registry_index=hashlib.sha256(json.dumps(hashes,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        library_index=hashlib.sha256(json.dumps(library_hashes,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        if registry_index!=prior.get('package_checksum_index_sha256') or library_index!=prior.get('library_checksum_index_sha256'):
+            raise ValueError('Checksum index differs from exact prior closure; preserve tree')
+        print('stage=native-stdlib-tree-revalidated '+json.dumps(metrics)+' previous_closure_sha256='+PRIOR_CLOSURE_SHA,flush=True)
     tpl=file(src/'tools/rust/cargo-config.toml.template',dev)
     if blob(tpl)!=CARGO_TEMPLATE_BLOB:raise ValueError('Unexpected Chromium Cargo config template')
     sysroot=src/'third_party/llvm-build-tools/debian_bullseye_arm64_sysroot'
@@ -138,6 +176,8 @@ def main(root,lockpath,mappath,boot):
         if not vlink.is_symlink() or os.readlink(vlink)!=str(vendor) or vlink.resolve()!=vendor:raise ValueError('Existing vendor path differs')
     for p,data in targets.items():
         if os.path.lexists(p.parent):realdir(p.parent,dev);checked_config(p,data,dev)
+    if prior and {str(path):hashlib.sha256(data).hexdigest() for path,data in targets.items()}!=prior.get('config_hashes'):
+        raise ValueError('Offline config differs from prior closure; preserve files')
     # All inputs checked first; only create exact previously absent paths.
     health(boot)
     if not os.path.lexists(vlink):os.symlink(str(vendor),vlink)
