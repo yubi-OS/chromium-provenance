@@ -1,0 +1,75 @@
+name: Chromium hosted root Node modules inventory
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: chromium-hosted-root-node-modules-inventory
+  cancel-in-progress: false
+
+jobs:
+  node-modules:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Measure exact Chromium root GCS npm archive off-device
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "${RUNNER_TEMP:?}/devtools-node.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          archive="$work/node_modules.tar.gz"
+          sha=5b5e38c58094ee898b1eceb29df7d3a2a2e6b07add6a05b4c554eef0dfb56465
+          timeout --kill-after=3s 90s curl --fail --silent --show-error --location --max-redirs 2 --proto '=https' --proto-redir '=https' --max-filesize 11436046 -o "$archive" "https://storage.googleapis.com/chromium-nodejs/8b170cc9b6a9725b4082b7b2255ca797bc80ea5f?generation=1792004641957491"
+          test "$(stat -c %s "$archive")" = 11436046
+          printf '%s  %s\n' "$sha" "$archive" | sha256sum -c -
+          python3 -I -B - "$archive" <<'PY'
+          import collections,hashlib,json,posixpath,sys,tarfile
+          from pathlib import PurePosixPath
+          names={}
+          total=0
+          kinds=collections.Counter()
+          groups=collections.Counter()
+          links=[]
+          with tarfile.open(sys.argv[1],"r:gz") as tar:
+              for m in tar:
+                  p=PurePosixPath(m.name)
+                  n=str(p)
+                  if p.is_absolute() or ".." in p.parts or n in names or not n or "\\" in n:
+                      raise ValueError("Unexpected entry path "+m.name)
+                  names[n]=m
+                  if m.isfile():
+                      kinds["regular"]+=1
+                      total+=m.size
+                      groups[p.parts[0]]+=m.size
+                  elif m.isdir():
+                      kinds["directory"]+=1
+                  elif m.issym() or m.islnk():
+                      kind="symlink" if m.issym() else "hardlink"
+                      kinds[kind]+=1
+                      dest=posixpath.normpath(posixpath.join(posixpath.dirname(n),m.linkname) if m.issym() else m.linkname)
+                      if not m.linkname or m.linkname.startswith("/") or dest==".." or dest.startswith("../"):
+                          raise ValueError("Link escapes archive")
+                      links.append((kind,n,m.linkname,dest))
+                  else:
+                      raise ValueError("Unsupported tar member "+m.name)
+                  if len(names)>100000 or total>512*1024**2:
+                      raise ValueError("Archive exceeds hosted bounds")
+              required=[n for n in names if n.endswith("@bufbuild/protobuf/dist/cjs/create.js")]
+              if len(required)!=1:raise ValueError(f"Expected exactly one pinned protobuf path: {required}")
+              with tar.extractfile(names[required[0]]) as f:
+                  print("required protobuf path="+required[0]+" sha256="+hashlib.file_digest(f,"sha256").hexdigest())
+              print("first names="+repr(sorted(names)[:20]))
+              for kind,n,link,dest in links[:30]:
+                  print(f"{kind} {n} -> {link} normalized {dest}")
+              for name,size in groups.most_common(18):
+                  print(f"group {name} regular_bytes={size}")
+              regular=sorted((n,m.size) for n,m in names.items() if m.isfile())
+              for i in range(4):
+                  group=regular[len(regular)*i//4:len(regular)*(i+1)//4]
+                  print(f"quarter {i} files={len(group)} regular_bytes={sum(v for _,v in group)}")
+          print(f"stage=chromium-root-node-modules-hosted-verified compressed_bytes=11436046 expanded_regular_bytes={total} entries={len(names)} counts={dict(kinds)}")
+          PY
