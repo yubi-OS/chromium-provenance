@@ -59,9 +59,17 @@ def elf64_x86(p):
 
 def promote_libs(files,target,boot):
     files=sorted(set(p for p in files if not p.name.startswith("libamd64_std_scratch-")))
+    rlibs={p.stem:p for p in files if p.suffix==".rlib"}
+    metadata={p.stem:p for p in files if p.suffix==".rmeta"}
+    if len(rlibs)!=sum(p.suffix==".rlib" for p in files) or len(metadata)!=sum(p.suffix==".rmeta" for p in files):
+        raise ValueError("Ambiguous target Rust artifact names")
+    # Cargo 1.101 splits full metadata out of rlibs. The compiler needs each
+    # matching .rmeta, rather than the object-only metadata stub in the .rlib.
+    if set(rlibs)!=set(metadata) or len(files)!=2*len(rlibs):
+        raise ValueError("Each target rlib needs its exact matching full rmeta")
     needed=("std","core","alloc","compiler_builtins","panic_abort","panic_unwind")
     for name in needed:
-        if sum(p.name.startswith("lib"+name+"-") for p in files)!=1:
+        if sum(p.name.startswith("lib"+name+"-") for p in rlibs.values())!=1:
             raise ValueError("Missing or ambiguous stdlib crate "+name)
     if not 0<len(files)<=100:
         raise ValueError("Unexpected stdlib file count")
@@ -71,7 +79,7 @@ def promote_libs(files,target,boot):
     start=time.monotonic();written=0;hashes={}
     for p in files:
         st=p.lstat()
-        if not stat.S_ISREG(st.st_mode) or p.is_symlink() or not re.fullmatch(r"lib[a-zA-Z0-9_]+-[a-f0-9]+\.rlib",p.name):
+        if not stat.S_ISREG(st.st_mode) or p.is_symlink() or not re.fullmatch(r"lib[a-zA-Z0-9_]+-[a-f0-9]+\.(?:rlib|rmeta)",p.name):
             raise ValueError("Unexpected dependency file")
         expected=sha(p);out=target/p.name
         with p.open("rb") as i,out.open("xb") as o:
@@ -144,10 +152,16 @@ def main(src,boot):
         if row.get("reason")!="compiler-artifact":continue
         for name in row.get("filenames",[]):
             f=Path(name)
-            if f.suffix!=".rlib" or not f.name.startswith("lib") or f.name.startswith("libamd64_std_scratch"):
+            if f.suffix not in {".rlib",".rmeta"} or not f.name.startswith("lib") or f.name.startswith("libamd64_std_scratch"):
                 continue
             if f.is_absolute() and f.is_relative_to(target_root) and f.resolve()==f:
                 artifact_paths.add(f)
+    # Some Cargo artifact messages list only the final rlib; require the sibling full metadata file from the same fresh unit output.
+    for f in tuple(artifact_paths):
+        if f.suffix==".rlib":
+            companion=f.with_suffix(".rmeta")
+            if companion.is_file() and companion.resolve()==companion:
+                artifact_paths.add(companion)
     print("stage=amd64-cargo-artifacts count="+str(len(artifact_paths))+" names="+json.dumps(sorted(p.name for p in artifact_paths)),flush=True)
     if not artifact_paths:raise ValueError("Cargo emitted no target rlib artifact paths")
     health(boot)
@@ -169,6 +183,6 @@ def main(src,boot):
         if sha(final/"lib"/name)!=h:raise ValueError("Promoted rlib differs")
     if before!=seal():raise ValueError("ARM64 toolchain seal changed after promotion")
     health(boot)
-    print(f"stage=amd64-rust-std-verified rlibs={len(hashes)} bytes={total} receipt_sha256={sha(final/'.antimony-amd64-std.json')}",flush=True)
+    print(f"stage=amd64-rust-std-verified files={len(hashes)} bytes={total} receipt_sha256={sha(final/'.antimony-amd64-std.json')}",flush=True)
 
 if __name__=="__main__":main(Path(sys.argv[1]),sys.argv[2])
