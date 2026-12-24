@@ -121,7 +121,20 @@ def main(out,boot):
                 or built.get('node_transition_sha256')!=hashfile(transition,dev)):
             raise ValueError('Node transition receipt differs from build proof')
         result['node_transition_sha256']=hashfile(transition,dev)
-    elif 'node_transition_sha256' in built:
+        if result['node_transition_sha256']!='d82e66db41453c13af83055c6b87db8547e93dd4c5345af54bcf7734f41835a4':
+            raise ValueError('Prior Node transition receipt differs')
+        pinned=out/'.antimony-arm64-release-pinned-node-transition.json'
+        regular(pinned,dev)
+        ptr=json.loads(pinned.read_text())
+        if (ptr.get('original_plan_sha256')!=result['plan_sha256'] or ptr.get('gn_receipt_sha256')!=result['gn_receipt_sha256']
+                or ptr.get('previous_transition_sha256')!=result['node_transition_sha256']
+                or ptr.get('old_node_sha256')!='bb1497bdf93ca44251a2eaaff4fd128d3950b2ca433deba0ad9e16fbd7f24ed5'
+                or ptr.get('previous_node_sha256')!='3e53e5ff5eaa922f1b4308312d50da9091db62d40b87716ad36c60b347e7f984'
+                or ptr.get('new_node_sha256')!='1d85dcfd413b46869a6b34072bdb91e429df128bf8c3381d2dbd57b0f29da225'
+                or built.get('pinned_node_transition_sha256')!=hashfile(pinned,dev)):
+            raise ValueError('Pinned Node transition receipt differs from build proof')
+        result['pinned_node_transition_sha256']=hashfile(pinned,dev)
+    elif 'node_transition_sha256' in built or 'pinned_node_transition_sha256' in built or os.path.lexists(out/'.antimony-arm64-release-pinned-node-transition.json'):
         raise ValueError('Missing Node transition evidence')
     with tempfile.TemporaryDirectory(dir='/dev/shm',prefix='antimony-package-verify-') as td:
         td=Path(td)
