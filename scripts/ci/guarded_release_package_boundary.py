@@ -84,8 +84,18 @@ def pkg_record(out, kind, dev):
 
 
 def base(out, dev):
-    return {'plan_sha256': digest(out / OWNER, dev),
-            'gn_receipt_sha256': digest(out / GN, dev)}
+    result = {'plan_sha256': digest(out / OWNER, dev),
+              'gn_receipt_sha256': digest(out / GN, dev)}
+    transition = out / '.antimony-arm64-release-node-transition.json'
+    if os.path.lexists(transition):
+        record = load(transition, dev)
+        if (record.get('original_plan_sha256') != result['plan_sha256']
+                or record.get('gn_receipt_sha256') != result['gn_receipt_sha256']
+                or record.get('old_node_sha256') != 'bb1497bdf93ca44251a2eaaff4fd128d3950b2ca433deba0ad9e16fbd7f24ed5'
+                or record.get('new_node_sha256') != '3e53e5ff5eaa922f1b4308312d50da9091db62d40b87716ad36c60b347e7f984'):
+            raise ValueError('Node transition evidence differs')
+        result['node_transition_sha256'] = digest(transition, dev)
+    return result
 
 
 def require_record(out, kind, expected, dev):
