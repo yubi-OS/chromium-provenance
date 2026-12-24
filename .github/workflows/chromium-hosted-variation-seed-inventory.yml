@@ -1,0 +1,90 @@
+name: Chromium hosted variation seed inventory
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: chromium-hosted-variation-seed-inventory
+  cancel-in-progress: false
+
+jobs:
+  pin-package:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Resolve exact CIPD revision and verify its archive off the SD runner
+        shell: bash
+        env:
+          TOOL_NAME: variation-seed
+          PACKAGE: chromium/chrome/test/data/variations/cipd
+          VERSION: LP2tJ1dQ0Sx9ySg8U-BprgvOD2wwOfzGM_qcVxqAy0UC
+          
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d "${RUNNER_TEMP:?}/chromium-cipd.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir "$work/home" "$work/infra"
+          export HOME="$work/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+          export GIT_TERMINAL_PROMPT=0
+          depot=f16280dcfa3b87960a46ddd57f019f0f6a66c683
+          bounded() {
+            timeout --kill-after=4s 75s python3 -I -B -c 'import os,resource,sys; n=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_FSIZE,(n,n)); os.execvp(sys.argv[2],sys.argv[2:])' "$@"
+          }
+          git init -q --bare --template= "$work/depot.git"
+          bounded 33554432 git -C "$work/depot.git" -c http.followRedirects=false -c fetch.unpackLimit=1 -c gc.auto=0 fetch --depth=1 --no-tags https://chromium.googlesource.com/chromium/tools/depot_tools.git "$depot"
+          test "$(git -C "$work/depot.git" rev-parse --verify 'FETCH_HEAD^{commit}')" = "$depot"
+          bootver=$(git -C "$work/depot.git" show "$depot:cipd_client_version")
+          [[ "$bootver" =~ ^git_revision:[0-9a-f]{40}$ ]]
+          bootsha=$(git -C "$work/depot.git" show "$depot:cipd_client_version.digests" | awk '$1=="linux-amd64" && $2=="sha256" {print $3}')
+          [[ "$bootsha" =~ ^[0-9a-f]{64}$ ]]
+          bounded 33554432 curl --fail --silent --show-error --location --max-redirs 4 --proto '=https' --proto-redir '=https' --get --data-urlencode "platform=linux-amd64" --data-urlencode "version=$bootver" -o "$work/cipd" https://chrome-infra-packages.appspot.com/client
+          printf '%s  %s\n' "$bootsha" "$work/cipd" | sha256sum -c -
+          chmod 0700 "$work/cipd"
+          bounded 33554432 "$work/cipd" pkg-fetch "$PACKAGE" -version "$VERSION" -out "$work/package.zip" -json-output "$work/pin.json"
+          python3 -I -B - "$work" <<'PY'
+          import hashlib
+          import json
+          import os
+          import stat
+          import sys
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          work=Path(sys.argv[1])
+          pkg=work/"package.zip"
+          pin=json.loads((work/"pin.json").read_text())["result"]
+          if (pin["package"],pin["instance_id"])!=(os.environ["PACKAGE"],os.environ["VERSION"]):
+              raise ValueError("CIPD receipt mismatch")
+          with pkg.open("rb") as f:
+              sha=hashlib.file_digest(f,"sha256").hexdigest()
+          if sha!="2cfdad275750d12c7dc9283c53e069ae0bce0f6c3039fcc633fa9c571a80cb45":
+              raise ValueError("Exact content-addressed archive hash mismatch")
+          names=set()
+          total=0
+          with zipfile.ZipFile(pkg) as arc:
+              entries=arc.infolist()
+              for f in entries:
+                  p=PurePosixPath(f.filename)
+                  n=f.filename.rstrip("/")
+                  mode=f.external_attr>>16
+                  if p.is_absolute() or ".." in p.parts or str(p)!=n or n in names or not n or "\\" in n:
+                      raise ValueError("Unsafe or duplicate member")
+                  names.add(n)
+                  if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_IFMT(mode)==0):
+                      raise ValueError("Unsafe entry type")
+                  total+=f.file_size
+                  print(f"member {n} bytes={f.file_size} mode={mode:o}")
+              if len(entries)>5000 or total>65*1024**2 or "BUILD.gn" not in names:
+                  raise ValueError("Unexpected package profile")
+              content=arc.read("BUILD.gn")
+              if b"single_group_per_study_prefer_existing_behavior_seed" not in content:
+                  raise ValueError("Expected GN target missing")
+              build_sha=hashlib.sha256(content).hexdigest()
+          print(f"stage=variation-seed-hosted-verified package={pin['package']} instance={pin['instance_id']} "
+                f"archive_sha256={sha} archive_bytes={pkg.stat().st_size} expanded_bytes={total} "
+                f"entries={len(entries)} build_gn_sha256={build_sha}",flush=True)
+          PY
