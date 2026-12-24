@@ -75,7 +75,7 @@ def verify_targets(src,boot,repo):
     libc_sha=x64(libc)
     native_raw=subprocess.check_output([sys.executable,"-I","-B",str(HERE/"seal_native_arm64_release.py"),str(src),boot],timeout=120)
     if sha(native_raw)!=s["arm64_seal_sha256"] or sha(native_raw)!=c["arm64_toolchain_seal_sha256"]:raise ValueError("Native compiler seal differs")
-    native=json.loads(native_raw)
+    native=json.loads(native_raw.splitlines()[-1])  # final canonical seal; prior lines are verification status
     if native["hashes"]["host/node"]!="1d85dcfd413b46869a6b34072bdb91e429df128bf8c3381d2dbd57b0f29da225":raise ValueError("Pinned Node differs")
     return {"llvm_sha256":LLVM,"rust_std_sha256":STD,"native_toolchain_seal_sha256":sha(native_raw),"sysroot_libc_sha256":libc_sha}
 def main(phase,root,boot,repo):
