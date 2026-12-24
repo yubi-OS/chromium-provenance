@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Guard reviewed packager inputs and preserve output across serial packaging."""
+import hashlib
+import json
+import os
+import pathlib
+import stat
+import subprocess
+import sys
+
+SOURCE = {
+    'chrome/installer/installers.gni': 'bb694ffe8a545429a9530e0b4d880e7375d055c9',
+    'chrome/installer/linux/BUILD.gn': '9363b4ce4652d0896a371aad559da6abfbb6dfca',
+    'chrome/installer/linux/debian/build.py': 'e9d12851e35b38b0cf409dc019b89eba3a7d5028',
+    'chrome/installer/linux/rpm/build.py': '874f0cccc5d332309e1bf2cab520ab69a09dd1b9',
+    'chrome/installer/linux/common/installer.py': '24e379aba76a0f79a0944ccec79c3716b1a4783e',
+}
+SCRATCH = ('deb-staging-stable', 'deb-tmp-stable', 'rpm-staging-stable',
+           'rpm-tmp-stable', 'rpm-build-stable')
+PACKAGES = {'deb': 'antimony-stable_159.0.8154.112-1_arm64.deb',
+            'rpm': 'antimony-stable-159.0.8154.112-1.aarch64.rpm'}
+OWNER = '.antimony-arm64-release-owner.json'
+GN = '.antimony-arm64-gn-verified.json'
+CHROME = '.antimony-arm64-chrome-complete.json'
+COMPLETE = '.antimony-arm64-release-build-complete.json'
+
+
+def regular(p, dev):
+    s = p.lstat()
+    if (not stat.S_ISREG(s.st_mode) or p.resolve() != p or s.st_uid != os.getuid()
+            or s.st_nlink != 1 or s.st_dev != dev):
+        raise ValueError('Unexpected release file: ' + str(p))
+    return s
+
+
+def digest(p, dev):
+    regular(p, dev)
+    with p.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def load(p, dev):
+    regular(p, dev)
+    return json.loads(p.read_text())
+
+
+def preserve(p, data, dev):
+    raw = (json.dumps(data, sort_keys=True, separators=(',', ':')) + '\n').encode()
+    if os.path.lexists(p):
+        regular(p, dev)
+        if p.read_bytes() != raw:
+            raise ValueError('Existing receipt differs; preserved: ' + str(p))
+    else:
+        with p.open('xb') as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+    return hashlib.sha256(raw).hexdigest()
+
+
+def absent(p):
+    if os.path.lexists(p):
+        raise ValueError('Existing package or scratch preserved: ' + str(p))
+
+
+def exact_sources(src):
+    for relative, expected in SOURCE.items():
+        p = src / relative
+        regular(p, src.stat().st_dev)
+        actual = subprocess.check_output(
+            ['git', '-C', str(src), 'hash-object', '--no-filters', '--', str(p)],
+            text=True).strip()
+        if actual != expected:
+            raise ValueError('Packager source differs: ' + relative)
+    print('stage=packager-source-verified', flush=True)
+
+
+def pkg_record(out, kind, dev):
+    path = out / PACKAGES[kind]
+    s = regular(path, dev)
+    if not 0 < s.st_size <= 1024**3:
+        raise ValueError('Unexpected package size')
+    return {'sha256': digest(path, dev), 'bytes': s.st_size}
+
+
+def base(out, dev):
+    return {'plan_sha256': digest(out / OWNER, dev),
+            'gn_receipt_sha256': digest(out / GN, dev)}
+
+
+def require_record(out, kind, expected, dev):
+    record = load(out / ('.antimony-arm64-' + kind + '-complete.json'), dev)
+    if record != dict(expected, package=PACKAGES[kind], **pkg_record(out, kind, dev)):
+        raise ValueError('Earlier package receipt or bytes differ')
+
+
+def boundary(out, phase):
+    dev = out.stat().st_dev
+    for name in SCRATCH:
+        absent(out / name)
+    # No other package-like filenames for this format can be silently adopted.
+    expected = base(out, dev)
+    if phase == 'build-pre':
+        for name in [*PACKAGES.values(), CHROME, COMPLETE,
+                     '.antimony-arm64-deb-complete.json', '.antimony-arm64-rpm-complete.json']:
+            absent(out / name)
+    elif phase == 'build-post':
+        for name in PACKAGES.values():
+            absent(out / name)
+        chrome = out / 'chrome'
+        regular(chrome, dev)
+        with chrome.open('rb') as f:
+            elf = f.read(20)
+        if elf[:6] != b'\x7fELF\x02\x01' or int.from_bytes(elf[18:20], 'little') != 183:
+            raise ValueError('Chrome is not native ARM64 ELF')
+        proof = preserve(out / CHROME, dict(expected, chrome_sha256=digest(chrome, dev)), dev)
+        print('stage=arm64-chrome-build-verified receipt_sha256=' + proof)
+    elif phase in ('deb-pre', 'deb-post', 'rpm-pre', 'rpm-post'):
+        chrome = load(out / CHROME, dev)
+        if chrome != dict(expected, chrome_sha256=digest(out / 'chrome', dev)):
+            raise ValueError('Chrome receipt or binary differs')
+        kind, step = phase.split('-')
+        prior = 'deb' if kind == 'rpm' else None
+        if prior:
+            require_record(out, prior, expected, dev)
+        else:
+            absent(out / PACKAGES['rpm'])
+            absent(out / '.antimony-arm64-rpm-complete.json')
+        absent(out / COMPLETE)
+        if step == 'pre':
+            absent(out / PACKAGES[kind])
+            absent(out / ('.antimony-arm64-' + kind + '-complete.json'))
+        else:
+            proof = preserve(out / ('.antimony-arm64-' + kind + '-complete.json'),
+                             dict(expected, package=PACKAGES[kind], **pkg_record(out, kind, dev)), dev)
+            print('stage=arm64-' + kind + '-build-verified receipt_sha256=' + proof)
+            if kind == 'rpm':
+                require_record(out, 'deb', expected, dev)
+                require_record(out, 'rpm', expected, dev)
+                result = dict(expected, packages={
+                    PACKAGES[k]: pkg_record(out, k, dev) for k in PACKAGES})
+                proof = preserve(out / COMPLETE, result, dev)
+                print('stage=arm64-release-build-complete receipt_sha256=' + proof)
+    else:
+        raise ValueError('Unknown packaging phase')
+    print('stage=package-boundary-verified phase=' + phase, flush=True)
+
+
+if __name__ == '__main__':
+    phase, name = sys.argv[1:]
+    p = pathlib.Path(name)
+    if p.resolve() != p or not p.is_dir() or p.stat().st_uid != os.getuid():
+        raise ValueError('Unexpected working directory')
+    if phase == 'source':
+        exact_sources(p)
+    else:
+        boundary(p, phase)
