@@ -57,8 +57,8 @@ def elf64_x86(p):
     with p.open("rb") as f:h=f.read(20)
     return len(h)==20 and h[:6]==b"\x7fELF\x02\x01" and int.from_bytes(h[18:20],"little")==62
 
-def promote_libs(deps,target,boot):
-    files=sorted(p for p in deps.glob("lib*.rlib") if not p.name.startswith("libamd64_std_scratch-"))
+def promote_libs(files,target,boot):
+    files=sorted(set(p for p in files if not p.name.startswith("libamd64_std_scratch-")))
     needed=("std","core","alloc","compiler_builtins","panic_abort","panic_unwind")
     for name in needed:
         if sum(p.name.startswith("lib"+name+"-") for p in files)!=1:
@@ -131,7 +131,25 @@ def main(src,boot):
     if not elf64_x86(work/"probe-c"):raise ValueError("Cross C linker did not produce AMD64 ELF")
     print("stage=amd64-c-cross-link-verified",flush=True)
     run([str(tc/"bin/cargo"),"generate-lockfile","--offline"])
-    run([str(tc/"bin/cargo"),"build","--release","--offline","--locked","--target",TRIPLE,"-Z","build-std=std,panic_abort","-j","2"])
+    # Cargo may move internal build artifacts away from the historical release/deps
+    # directory. Its machine-readable compiler-artifact message is the source of truth.
+    cargo_args=[str(tc/"bin/cargo"),"build","--release","--offline","--locked","--target",TRIPLE,
+                "-Z","build-std=std,panic_abort","-j","2","--message-format=json-render-diagnostics"]
+    artifact_paths=set()
+    stdout=subprocess.check_output(cargo_args,cwd=work,env=env,text=True)
+    target_root=(work/"target"/TRIPLE).resolve()
+    for line in stdout.splitlines():
+        try: row=json.loads(line)
+        except json.JSONDecodeError: continue
+        if row.get("reason")!="compiler-artifact":continue
+        for name in row.get("filenames",[]):
+            f=Path(name)
+            if f.suffix!=".rlib" or not f.name.startswith("lib") or f.name.startswith("libamd64_std_scratch"):
+                continue
+            if f.is_absolute() and f.is_relative_to(target_root) and f.resolve()==f:
+                artifact_paths.add(f)
+    print("stage=amd64-cargo-artifacts count="+str(len(artifact_paths))+" names="+json.dumps(sorted(p.name for p in artifact_paths)),flush=True)
+    if not artifact_paths:raise ValueError("Cargo emitted no target rlib artifact paths")
     health(boot)
     write_exact(work/"probe.rs",b'fn main(){assert_eq!(std::mem::size_of::<usize>(),8);println!("amd64");}\n')
     with tempfile.TemporaryDirectory(dir=final.parent,prefix=".amd64-std-") as temp:
@@ -139,7 +157,7 @@ def main(src,boot):
         stage=temp/"sysroot";target=stage/"lib/rustlib"/TRIPLE
         target.mkdir(parents=True)
         lib=target/"lib"
-        hashes,total=promote_libs(work/"target"/TRIPLE/"release/deps",lib,boot)
+        hashes,total=promote_libs(artifact_paths,lib,boot)
         run([str(tc/"bin/rustc"),"--sysroot",str(stage),"--target",TRIPLE,"-Clinker="+str(linker),str(work/"probe.rs"),"-o",str(work/"probe-rust")])
         if not elf64_x86(work/"probe-rust"):raise ValueError("Rust cross link did not produce AMD64 ELF")
         receipt=dict(owner,rlibs=hashes,bytes=total,arm64_seal_sha256=before,rust_probe_sha256=sha(work/"probe-rust"))
