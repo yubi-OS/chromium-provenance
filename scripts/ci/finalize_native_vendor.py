@@ -24,6 +24,30 @@ def file(p,dev,limit=16*1024**2):
     if p.resolve()!=p or not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_dev!=dev or st.st_nlink!=1 or st.st_size>limit:
         raise ValueError('Unexpected file '+str(p))
     return p.read_bytes()
+def stdlib_lockfile(p,dev):
+    """Read just the immutable pinned stdlib lock, including a build-created hardlink.
+
+    No file is changed. A hardlink is not accepted for configs, receipts, or
+    any other paths, and it must have the exact pinned bytes and stable inode.
+    """
+    if p.name!='Cargo.lock' or p.parent.name!='library':
+        raise ValueError('Unexpected stdlib lock path')
+    st=p.lstat()
+    resolved=(p.resolve()==p)
+    print('stage=native-stdlib-lock-metadata '+json.dumps(dict(regular=stat.S_ISREG(st.st_mode),real_path=resolved,uid=st.st_uid,expected_uid=os.getuid(),device_matches=st.st_dev==dev,nlink=st.st_nlink,size=st.st_size)),flush=True)
+    if not resolved or not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_dev!=dev or st.st_nlink<1 or st.st_size>16*1024**2:
+        raise ValueError('Unexpected stdlib Cargo lock metadata; preserve file')
+    def identity(s):
+        return (s.st_dev,s.st_ino,s.st_mode,s.st_uid,s.st_gid,s.st_size,s.st_nlink,s.st_mtime_ns,s.st_ctime_ns)
+    with os.fdopen(os.open(p,os.O_RDONLY|os.O_NOFOLLOW),'rb') as f:
+        if identity(os.fstat(f.fileno()))!=identity(st):raise ValueError('Stdlib lock changed before read')
+        data=f.read(16*1024**2+1)
+        if identity(os.fstat(f.fileno()))!=identity(st) or identity(p.lstat())!=identity(st):
+            raise ValueError('Stdlib lock changed during read')
+    if len(data)!=st.st_size or blob(data)!=STDLIB_LOCK_BLOB:
+        raise ValueError('Pinned stdlib lock content differs; preserve file')
+    print('stage=native-stdlib-lock-pinned-verified nlink='+str(st.st_nlink),flush=True)
+    return data
 def jsonfile(p,dev,limit=16*1024**2):return json.loads(file(p,dev,limit))
 def checked_config(path,data,dev):
     if os.path.lexists(path):
@@ -92,7 +116,7 @@ def main(root,lockpath,mappath,boot):
         hashes[name]=package_check(vendor/name,checksum,dev)
         if i%128==0:health(boot)
     lib=rust/'library';stdlib=lib/'vendor';realdir(stdlib,dev)
-    liblock=file(lib/'Cargo.lock',dev)
+    liblock=stdlib_lockfile(lib/'Cargo.lock',dev)
     if blob(liblock)!=STDLIB_LOCK_BLOB:raise ValueError('Rust stdlib Cargo lock differs')
     library_packages={f"{p['name']}-{p['version']}":p['checksum'] for p in tomllib.loads(liblock.decode())['package'] if p.get('source')=='registry+https://github.com/rust-lang/crates.io-index'}
     if len(library_packages)!=31 or {p.name for p in stdlib.iterdir()}!=set(library_packages):raise ValueError('Stdlib package closure differs')
