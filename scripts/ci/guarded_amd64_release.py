@@ -134,6 +134,65 @@ def quarantine_zero_link_inputs(out,dev):
     print("stage=amd64-zero-link-inputs-quarantined count=9 receipt_sha256="+proof,flush=True)
     return True
 
+
+# The final native linker arguments carry Rust archives outside chrome.rsp.
+# Run 51863197996 rebuilt all nine response-file inputs; the remaining
+# OpenScreen rust_rlib and its metadata were both zero at the same boundary.
+ZERO_RUST_PAIR=(
+    "obj/third_party/openscreen/src/cast/streaming/librtp_rust_f39e2291.rlib",
+    "obj/third_party/openscreen/src/cast/streaming/librtp_rust_f39e2291.rmeta",
+)
+def quarantine_zero_rust_pair(out,dev):
+    entries=[]
+    for relative in ZERO_RUST_PAIR:
+        p=out/relative
+        st=boundary.regular(p,dev)
+        if st.st_size==0:entries.append((relative,p,st))
+    if not entries:return False
+    if tuple(x[0] for x in entries)!=ZERO_RUST_PAIR:
+        raise ValueError("Unexpected subset of zero Rust pair; preserved")
+    first=out/".antimony-amd64-zero-link-inputs-20261225/receipt.json"
+    if boundary.digest(first,dev)!="5144a0001de1bb046c531b2bcd8906daa3810ac022f0a7449c9426ef4c5f3809":
+        raise ValueError("Prior nine-file recovery receipt differs")
+    for relative in ZERO_LINK_INPUTS:
+        if boundary.regular(out/relative,dev).st_size<=0:
+            raise ValueError("Prior recovery remains empty: "+relative)
+    graph=output(["/usr/bin/ninja","-C",str(out),"-t","query","chrome"],timeout=60)
+    rust_inputs=set(l.strip().lstrip("|").strip() for l in graph.splitlines()
+                    if l.strip().endswith((".rlib",".rmeta")))
+    if len(rust_inputs)!=251 or ZERO_RUST_PAIR[0] not in rust_inputs:
+        raise ValueError("Exact Rust link dependency set differs")
+    if any(not (out/p).is_file() or (out/p).stat().st_size==0 for p in rust_inputs
+           if p!=ZERO_RUST_PAIR[0]):
+        raise ValueError("Unexpected additional zero Rust link input")
+    producer=output(["/usr/bin/ninja","-C",str(out),"-t","query",ZERO_RUST_PAIR[0]],timeout=60)
+    if "input: rust_rlib" not in producer or "../../third_party/openscreen/src/cast/streaming/impl/rtp_wire.rs" not in producer:
+        raise ValueError("Rust bridge producer differs")
+    for relative,p,st in entries:
+        if not 1798190743<=st.st_mtime<1798190747:
+            raise ValueError("Zero Rust input outside observed interruption: "+relative)
+    q=out/".antimony-amd64-zero-rust-pair-20261225"
+    boundary.absent(q)
+    q.mkdir(mode=0o700);dir_ok(q,dev)
+    observed={relative:{"bytes":st.st_size,"mtime_ns":st.st_mtime_ns,
+                        "inode":st.st_ino} for relative,_,st in entries}
+    for relative,p,old in entries:
+        now=boundary.regular(p,dev)
+        if (now.st_ino,now.st_size,now.st_mtime_ns)!=(old.st_ino,0,old.st_mtime_ns):
+            raise ValueError("Zero Rust input changed: "+relative)
+        dest=q/relative
+        dest.parent.mkdir(parents=True,exist_ok=True)
+        dir_ok(dest.parent,dev);boundary.absent(dest);p.rename(dest)
+        moved=boundary.regular(dest,dev)
+        if (moved.st_ino,moved.st_size,moved.st_mtime_ns)!=(old.st_ino,0,old.st_mtime_ns):
+            raise ValueError("Rust quarantine identity differs: "+relative)
+    proof=boundary.preserve(q/"receipt.json",{
+        "failed_run":51863197996,"failed_job":160342760448,
+        "previous_recovery_receipt_sha256":boundary.digest(first,dev),
+        "rust_graph_sha256":sha(graph.encode()),"inputs":observed},dev)
+    print("stage=amd64-zero-rust-pair-quarantined count=2 receipt_sha256="+proof,flush=True)
+    return True
+
 def main(phase,root,boot,repo):
     if boot!=BOOT:raise ValueError("New host boot requires separate closure revalidation")
     if root!=Path("/srv/chromium-ci/chromium-build") or root.resolve()!=root:raise ValueError("Unexpected root")
@@ -202,12 +261,18 @@ def main(phase,root,boot,repo):
             if phase=="build":
                 for n in (*NAMES.values(),CHROME,FINAL,".antimony-amd64-deb-complete.json",".antimony-amd64-rpm-complete.json"):boundary.absent(out/n)
                 recovered=quarantine_zero_link_inputs(out,dev)
+                rust_recovered=quarantine_zero_rust_pair(out,dev)
                 pkg.health(boot)
                 call(affinity+["/usr/bin/ninja","-C",str(out),"-j2","-l8","chrome"],cwd=src)
                 if recovered:
                     for relative in ZERO_LINK_INPUTS:
                         if boundary.regular(out/relative,dev).st_size<=0:raise ValueError("Recovered input remains empty: "+relative)
                     print("stage=amd64-zero-link-inputs-rebuilt count=9",flush=True)
+                if rust_recovered:
+                    for relative in ZERO_RUST_PAIR:
+                        if boundary.regular(out/relative,dev).st_size<=0:
+                            raise ValueError("Recovered Rust input remains empty: "+relative)
+                    print("stage=amd64-zero-rust-pair-rebuilt count=2",flush=True)
                 boundary.regular(chrome,dev)
                 proof=boundary.preserve(out/CHROME,dict(record,chrome_sha256=x64(chrome)),dev)
                 print("stage=amd64-chrome-build-verified receipt_sha256="+proof,flush=True)
