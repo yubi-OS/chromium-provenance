@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Guard the cross-built AMD64 Antimony release on the existing ARM64 host."""
-import hashlib,importlib.util,json,os,re,shutil,stat,subprocess,sys,tempfile
+import hashlib,importlib.util,json,os,re,shlex,shutil,stat,subprocess,sys,tempfile
 from pathlib import Path
 HERE=Path(__file__).resolve().parent
 def local(name):
@@ -78,6 +78,62 @@ def verify_targets(src,boot,repo):
     native=json.loads(native_raw.splitlines()[-1])  # final canonical seal; prior lines are verification status
     if native["hashes"]["host/node"]!="1d85dcfd413b46869a6b34072bdb91e429df128bf8c3381d2dbd57b0f29da225":raise ValueError("Pinned Node differs")
     return {"llvm_sha256":LLVM,"rust_std_sha256":STD,"native_toolchain_seal_sha256":sha(native_raw),"sysroot_libc_sha256":libc_sha}
+
+# Only the nine link inputs observed truncated at the pre-reboot boundary in
+# run 51842371784. Never remove a non-empty object or change another tree.
+ZERO_LINK_INPUTS=(
+    "obj/third_party/openscreen/src/cast/common/channel/message_util.o",
+    "obj/third_party/openscreen/src/cast/common/channel/namespace_router.o",
+    "obj/third_party/openscreen/src/cast/common/channel/virtual_connection_router.o",
+    "obj/media/cast/openscreen/remoting_utils/remoting_message_factories.o",
+    "obj/media/cast/openscreen/remoting_utils/remoting_proto_enum_utils.o",
+    "obj/media/cast/openscreen/remoting_utils/rpc_call_message_handler.o",
+    "obj/third_party/openscreen/src/cast/streaming/libinput_proto.a",
+    "obj/third_party/openscreen/src/cast/streaming/libremoting_proto.a",
+    "obj/third_party/openscreen/src/cast/streaming/librtp_rust_cxx_generated.a",
+)
+def quarantine_zero_link_inputs(out,dev):
+    entries=[]
+    for relative in ZERO_LINK_INPUTS:
+        p=out/relative
+        if not os.path.lexists(p):continue
+        st=boundary.regular(p,dev)
+        if st.st_size==0:entries.append((relative,p,st))
+    if not entries:return False
+    if tuple(x[0] for x in entries)!=ZERO_LINK_INPUTS:
+        raise ValueError("Unexpected subset of zero link inputs; preserved")
+    rsp=out/"chrome.rsp"
+    if not 0<boundary.regular(rsp,dev).st_size<=4*1024**2:
+        raise ValueError("Unexpected Chrome link response")
+    inputs=set(shlex.split(rsp.read_text()))
+    if not set(ZERO_LINK_INPUTS)<=inputs:
+        raise ValueError("Known zero inputs not all in Chrome link response")
+    for relative,p,st in entries:
+        if not 1798190743<=st.st_mtime<1798190747:
+            raise ValueError("Zero link input outside observed interruption: "+relative)
+    q=out/".antimony-amd64-zero-link-inputs-20261225"
+    boundary.absent(q)
+    q.mkdir(mode=0o700)
+    dir_ok(q,dev)
+    observed={relative:{"bytes":st.st_size,"mtime_ns":st.st_mtime_ns,
+                        "inode":st.st_ino} for relative,_,st in entries}
+    for relative,p,old in entries:
+        now=boundary.regular(p,dev)
+        if (now.st_ino,now.st_size,now.st_mtime_ns)!=(old.st_ino,0,old.st_mtime_ns):
+            raise ValueError("Zero input changed; refusing move: "+relative)
+        dest=q/relative
+        dest.parent.mkdir(parents=True,exist_ok=True)
+        dir_ok(dest.parent,dev);boundary.absent(dest)
+        p.rename(dest)
+        moved=boundary.regular(dest,dev)
+        if (moved.st_ino,moved.st_size,moved.st_mtime_ns)!=(old.st_ino,0,old.st_mtime_ns):
+            raise ValueError("Quarantine identity differs: "+relative)
+    proof=boundary.preserve(q/"receipt.json",{
+        "failed_run":51842371784,"failed_job":160275877595,
+        "chrome_rsp_sha256":boundary.digest(rsp,dev),"inputs":observed},dev)
+    print("stage=amd64-zero-link-inputs-quarantined count=9 receipt_sha256="+proof,flush=True)
+    return True
+
 def main(phase,root,boot,repo):
     if boot!=BOOT:raise ValueError("New host boot requires separate closure revalidation")
     if root!=Path("/srv/chromium-ci/chromium-build") or root.resolve()!=root:raise ValueError("Unexpected root")
@@ -145,7 +201,13 @@ def main(phase,root,boot,repo):
             chrome=out/"chrome"
             if phase=="build":
                 for n in (*NAMES.values(),CHROME,FINAL,".antimony-amd64-deb-complete.json",".antimony-amd64-rpm-complete.json"):boundary.absent(out/n)
+                recovered=quarantine_zero_link_inputs(out,dev)
+                pkg.health(boot)
                 call(affinity+["/usr/bin/ninja","-C",str(out),"-j2","-l8","chrome"],cwd=src)
+                if recovered:
+                    for relative in ZERO_LINK_INPUTS:
+                        if boundary.regular(out/relative,dev).st_size<=0:raise ValueError("Recovered input remains empty: "+relative)
+                    print("stage=amd64-zero-link-inputs-rebuilt count=9",flush=True)
                 boundary.regular(chrome,dev)
                 proof=boundary.preserve(out/CHROME,dict(record,chrome_sha256=x64(chrome)),dev)
                 print("stage=amd64-chrome-build-verified receipt_sha256="+proof,flush=True)
