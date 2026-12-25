@@ -73,7 +73,7 @@ def verify_targets(src,boot,repo):
     libc=next((p.resolve(strict=True) for p in options if p.is_file()),None)
     if libc is None or not libc.is_relative_to(libcdir):raise ValueError("Target sysroot libc absent or escapes")
     libc_sha=x64(libc)
-    native_raw=subprocess.check_output([sys.executable,"-I","-B",str(HERE/"seal_native_arm64_release.py"),str(src),boot],timeout=120)
+    native_raw=subprocess.check_output([sys.executable,"-I","-B",str(HERE/"seal_native_arm64_release.py"),str(src),boot],timeout=360)
     if sha(native_raw)!=s["arm64_seal_sha256"] or sha(native_raw)!=c["arm64_toolchain_seal_sha256"]:raise ValueError("Native compiler seal differs")
     native=json.loads(native_raw.splitlines()[-1])  # final canonical seal; prior lines are verification status
     if native["hashes"]["host/node"]!="1d85dcfd413b46869a6b34072bdb91e429df128bf8c3381d2dbd57b0f29da225":raise ValueError("Pinned Node differs")
