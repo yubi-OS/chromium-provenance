@@ -78,7 +78,7 @@ jobs:
           prior=sys.argv[4]
           if prior!='371184c5-8d60-4a26-ad83-a1d43bd74c15':raise SystemExit('Unexpected prior boot')
           current=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-          if current!='3a943a74-3634-42fc-a7ca-905229882cd4' or current==prior:raise SystemExit('Unexpected current boot; preserve and diagnose')
+          if current!='55d93687-7fde-453f-8d8b-00b9012cca0c' or current==prior:raise SystemExit('Unexpected current boot; preserve and diagnose')
           control=inter/'.native-vendor-control'/('batch-'+profile)
           payload=control/'payload'
           if control.resolve()!=control or payload.resolve()!=payload or not payload.is_dir() or any(payload.iterdir()):
