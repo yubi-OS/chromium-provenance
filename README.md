@@ -4,11 +4,36 @@ Antimony is a Linux web browser built on Chromium with an **engine-layer content
 
 Development follows the Brave / ungoogled-chromium model: [`yubi-OS/chromium`](https://github.com/yubi-OS/chromium) is a clean mirror fork that is never patched directly, and this repo pins a Chromium tag (`PINNED.md`) and carries the delta (`components/`, `patches/`, `policy/`, `verifier/`, `demo/`).
 
-**Status: prerelease.** The first packages shipped 2026-10-07 as [`antimony-v153.0.8010.36-r2`](https://github.com/yubi-OS/chromium-provenance/releases/tag/antimony-v153.0.8010.36-r2). The newest published prerelease is [`antimony-v156.0.8078.47-r1`](https://github.com/yubi-OS/chromium-provenance/releases/tag/antimony-v156.0.8078.47-r1) (2026-10-23), built on Chromium 156.0.8078.47. The overlay is now pinned at Chromium 159.0.8154.112 (`PINNED.md`, `patches/patches-159/`); no 159 packages have been published yet. This is not production-ready software; the honest boundaries are listed below and enforced in `CONSTRAINTS.md`.
+**Latest release: [Antimony 159.0.8154.112](https://github.com/yubi-OS/chromium-provenance/releases/tag/antimony-v159.0.8154.112-r1)** (December 26, 2026 UTC). Linux ARM64 and AMD64 packages are available as DEB, RPM, and AppImage. Antimony is still experimental software; its limitations are listed below and enforced in `CONSTRAINTS.md`.
 
 Project site: [antimonybrowser.com](https://antimonybrowser.com) (also [antimony-browser.com](https://antimony-browser.com)).
 
-## Install (prerelease antimony-v156.0.8078.47-r1)
+## Install (Antimony 159.0.8154.112)
+
+[Release notes and assets](https://github.com/yubi-OS/chromium-provenance/releases/tag/antimony-v159.0.8154.112-r1) · [SHA256SUMS](https://github.com/yubi-OS/chromium-provenance/releases/download/antimony-v159.0.8154.112-r1/SHA256SUMS)
+
+| Package | Architecture | Size (GitHub, approx.) | SHA256 |
+|---|---|---|---|
+| [antimony-stable_159.0.8154.112-1_amd64.deb](https://github.com/yubi-OS/chromium-provenance/releases/download/antimony-v159.0.8154.112-r1/antimony-stable_159.0.8154.112-1_amd64.deb) | x86_64 | 128 MB | `f5f09d698dfc1d8b72f23d0c80051154395f08107910d486d1f1a4364bc5949e` |
+| [antimony-stable_159.0.8154.112-1_arm64.deb](https://github.com/yubi-OS/chromium-provenance/releases/download/antimony-v159.0.8154.112-r1/antimony-stable_159.0.8154.112-1_arm64.deb) | arm64 | 114 MB | `0330d48bef368f2fe9b09cd7cd2d9f0cc8ca7bd6aa8d2f4c7beab0c766206cdf` |
+| [antimony-stable-159.0.8154.112-1.x86_64.rpm](https://github.com/yubi-OS/chromium-provenance/releases/download/antimony-v159.0.8154.112-r1/antimony-stable-159.0.8154.112-1.x86_64.rpm) | x86_64 | 129 MB | `b3c693babd5ea33299e2545b43b8122553d68528348da090dae8379820a4c79c` |
+| [antimony-stable-159.0.8154.112-1.aarch64.rpm](https://github.com/yubi-OS/chromium-provenance/releases/download/antimony-v159.0.8154.112-r1/antimony-stable-159.0.8154.112-1.aarch64.rpm) | arm64 | 115 MB | `d75676d0d96139ef1eecf606cf5f02daff30eb758f6158a58ca6816331426400` |
+| [Antimony-159.0.8154.112-x86_64.AppImage](https://github.com/yubi-OS/chromium-provenance/releases/download/antimony-v159.0.8154.112-r1/Antimony-159.0.8154.112-x86_64.AppImage) | x86_64 | 170 MB | `7d9c3091146b04bf60c30b2bb66167a854ac2080279601034126254c27f20a82` |
+| [Antimony-159.0.8154.112-aarch64.AppImage](https://github.com/yubi-OS/chromium-provenance/releases/download/antimony-v159.0.8154.112-r1/Antimony-159.0.8154.112-aarch64.AppImage) | arm64 | 161 MB | `66915ad95d03d5864e592b7a5e89e5b828df4c4b596ed519f266065dce4cd9bb` |
+
+Download the appropriate package and the release's `SHA256SUMS` into the same directory. Verify before installing:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+The DEB and RPM install to `/opt/antimony` under the package name `antimony-stable`. AppImages need unprivileged user namespaces; on Ubuntu 24.04 and later they also need the AppArmor profile in [`packaging/appimage/`](packaging/appimage/README.md).
+
+The release was built using the HIGH-MEM ARM64 runner; each architecture's DEB and RPM contain the same stripped browser executable. Package metadata, architecture, and checksums were verified in CI, and both AppImages were structurally verified against their respective packaged executables. The ARM64 DEB was installed and manually launched successfully on Ubuntu 26.10. This is not a claim that every package or platform has been launch-tested.
+
+## Previous releases
+
+### Previous prerelease (antimony-v156.0.8078.47-r1)
 
 | Package | Architecture | Size | SHA256 |
 |---|---|---|---|
@@ -18,14 +43,6 @@ Project site: [antimonybrowser.com](https://antimonybrowser.com) (also [antimony
 | [antimony-stable-156.0.8078.47-1.aarch64.rpm](https://github.com/yubi-OS/chromium-provenance/releases/download/antimony-v156.0.8078.47-r1/antimony-stable-156.0.8078.47-1.aarch64.rpm) | arm64 | 134.6 MB | `7921e25c1cf2a379f7be3ff96b10813704153128426b34e38696900b4a48ecef` |
 | [Antimony-156.0.8078.47-x86_64.AppImage](https://github.com/yubi-OS/chromium-provenance/releases/download/antimony-v156.0.8078.47-r1/Antimony-156.0.8078.47-x86_64.AppImage) | x86_64 | 156.8 MB | `6d159e15e13381a387a5b0d357e1a7f95787ccc7696000ead916b867c3d3e37f` |
 | [Antimony-156.0.8078.47-aarch64.AppImage](https://github.com/yubi-OS/chromium-provenance/releases/download/antimony-v156.0.8078.47-r1/Antimony-156.0.8078.47-aarch64.AppImage) | arm64 | 160.3 MB | `01dd84f7b0ba80778e7332fca82a97e5dad5822dc65da8eb8b47972a5c1ca7a4` |
-
-The release also carries a `SHA256SUMS` file. Verify before installing:
-
-```sh
-sha256sum -c SHA256SUMS --ignore-missing
-```
-
-The deb and rpm install to `/opt/antimony` under the package name `antimony-stable`. AppImages need unprivileged user namespaces; on Ubuntu 24.04 and later they also need the AppArmor profile in [`packaging/appimage/`](packaging/appimage/README.md). The arm64 AppImage was tested on Ubuntu 26.04; the x86_64 AppImage is not tested yet.
 
 ### Previous prerelease (antimony-v153.0.8010.36-r2)
 
@@ -82,16 +99,17 @@ packaging/appimage/          AppArmor profile for the AppImage
 
 ## Build and CI
 
-The arm64 Chromium build runs on the org's self-hosted ARM64 runner (`HIGH-MEM`), and the amd64 build is cross-compiled from the same tree. Two manually dispatched workflows drive it:
+The Chromium 159 ARM64 release is built on the org's self-hosted ARM64 runner (`HIGH-MEM`), with the AMD64 release cross-compiled on that same host in a separate output directory. `PINNED.md` records the exact upstream commit; the active overlay is [`patches/patches-159/`](patches/patches-159/SERIES.md).
 
-- `arm64-chromium-sync.yml` checks out the commit in `PINNED.md` under `/mnt/extended/chromium-build`, syncs DEPS without hooks, stages the aarch64 host tools that DEPS still ships as x86-64 (node, tsc), and runs a `gn gen` smoke check.
-- `arm64-chromium-build.yml` applies `patches/patches-159/` strictly, builds or restores the native aarch64 LLVM/Rust/bindgen/Crubit toolchain, and builds `chrome-release` (arm64 chrome + deb + rpm), `content_shell`, or `amd64-release` (x64 cross chrome + deb + rpm). Release args live in `docs/arm64-release-args.gn` and `docs/amd64-release-args.gn`.
+The release's [CI evidence](https://github.com/yubi-OS/chromium-provenance/releases/tag/antimony-v159.0.8154.112-r1) records the completed ARM64 and AMD64 build, package verification and AppImage jobs. On main, `arm64-chromium-sync.yml` handles the pinned source setup; `chromium-guarded-arm64-release.yml` and `chromium-guarded-amd64-release.yml` expose guarded configure, build, DEB, RPM and verification phases. Additional prerequisite staging and packaging were performed for the 159 release.
 
-See [ARM64 CI](docs/arm64-linux-ci.md) for the toolchain history. The amd64 cross setup notes (`docs/amd64-cross-build.md`) are carried inside the Chromium patch series, not in this repo. GitHub-hosted CI on this repo validates the policy engine and the verifier.
+A [four-workflow consolidation](https://github.com/yubi-OS/chromium-provenance/blob/ci/four-workflow-consolidation-159/docs/four-workflow-consolidation.md) is prepared for the next release: sync, native ARM64 release, cross AMD64 release, then AppImage assembly and draft upload. It is source-verified on the development branch; a clean end-to-end replay is deferred until the next release. Repairs and diagnostics remain separate. GitHub-hosted CI on this repository validates the policy engine and verifier.
+
+See [ARM64 CI](docs/arm64-linux-ci.md) for toolchain history. Release GN args are in `docs/arm64-release-args.gn` and `docs/amd64-release-args.gn`.
 
 ## Known gaps
 
-- **Chromium base is pinned at 159.0.8154.112 for the next release; the newest published packages are 156.0.8078.47.** The rebase cadence is tracked in `PINNED.md`; this README makes no claim that Antimony is security-current with upstream Chromium. Check upstream advisories for CVEs fixed after the pin.
+- **Chromium base and the newest published packages are pinned at 159.0.8154.112.** The rebase cadence is tracked in `PINNED.md`; this README makes no claim that Antimony is security-current with upstream Chromium. Check upstream advisories for CVEs fixed after the pin.
 - **Detector coverage is partial.** Only the C2PA path is enabled today; the deferred detectors above have not shipped.
 - **Packages are not GPG-signed yet.** Verify with the SHA256 tables above or the release's `SHA256SUMS`; signing infrastructure is on the roadmap.
 - **False-positive rate is not yet measured on a public corpus.** Report gate false positives as issues; a dedicated reporting template is planned.
