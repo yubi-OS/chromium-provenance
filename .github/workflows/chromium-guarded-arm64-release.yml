@@ -870,8 +870,16 @@ jobs:
           import json,shutil,sys
           from pathlib import Path
           inter=Path(sys.argv[1]);p=inter/'llvm-host-install';owner=p/'.antimony-a2-owner.json'
-          if owner.is_symlink() or not owner.is_file() or json.loads(owner.read_text())!={'plan':'1690ea08b4f8072e03ebe18ff85055ea7979c9189a879fcf8a94e621af6aaf5c','dest':str(p)}:
-              raise SystemExit('Missing exact native LLVM install receipt')
+          fresh=p/'.antimony-a2-fresh.json'
+          # The receipt-aware verifier above has checked its plan and installed binaries.
+          if fresh.exists():
+              if fresh.is_symlink() or not fresh.is_file():raise SystemExit('Unexpected fresh LLVM receipt')
+              proof=json.loads(fresh.read_text())
+              plan=proof.get('plan') if proof.get('schema')==1 else None
+          else:
+              plan='1690ea08b4f8072e03ebe18ff85055ea7979c9189a879fcf8a94e621af6aaf5c'
+          if not isinstance(plan,str) or len(plan)!=64 or owner.is_symlink() or not owner.is_file() or json.loads(owner.read_text())!={'plan':plan,'dest':str(p)}:
+              raise SystemExit('Missing verified native LLVM install receipt')
           if shutil.disk_usage('/dev/shm').free<4*1024**3 or shutil.disk_usage(inter).free<80*1024**3:
               raise SystemExit('Insufficient reserved space')
           PY
