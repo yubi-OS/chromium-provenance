@@ -128,7 +128,7 @@ jobs:
     needs: prepare-clang-resources
     if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'prepare'
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 40
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -164,7 +164,11 @@ jobs:
           python3 -I -B scripts/ci/verify_native_llvm_receipt.py "$inter/llvm-host-install"
           boot=$(cat /proc/sys/kernel/random/boot_id)
           printf '%s boot=%s stage=amd64-rust-std-preflight\n' "$(date -u +%FT%TZ)" "$boot"
-          timeout --kill-after=30s 2100s nice -n 19 ionice -c3 python3 -I -B scripts/ci/guarded_amd64_rust_std.py "$src" "$boot"
+          if [[ -e "$inter/llvm-host-install/.antimony-a2-fresh.json" ]]; then
+            timeout --kill-after=30s 3000s nice -n 19 ionice -c3 python3 -I -B scripts/ci/fresh_amd64_rust_std.py "$src" "$boot"
+          else
+            timeout --kill-after=30s 2100s nice -n 19 ionice -c3 python3 -I -B scripts/ci/guarded_amd64_rust_std.py "$src" "$boot"
+          fi
           test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
           test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
           printf '%s boot=%s stage=amd64-rust-std-postflight\n' "$(date -u +%FT%TZ)" "$boot"
