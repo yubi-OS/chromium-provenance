@@ -6,9 +6,13 @@ from pathlib import Path
 HERE=Path(__file__).resolve().parent
 spec=importlib.util.spec_from_file_location("measured_source",HERE/"stage_large_dawn.py")
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+RUST_PREPARED="41b321963cf979d564d4bb447d9a09347664659f"
+RUST_PREPARED_TREE="d4617340246e3c71b77684125731f2152f4d9185"
 BASES=("rust-native-source","llvm-native-source","crubit-native-source","bindgen-native-source","crubit-abseil-source")
 def require(cond,msg):
     if not cond:raise ValueError(msg)
+def allowed_prepared(profile,actual,allow_prepared):
+    return allow_prepared and profile=='rust-native-source' and actual==RUST_PREPARED
 def head(path):
     return subprocess.check_output(["git","-C",str(path),"rev-parse","--verify","HEAD"],text=True,timeout=10).strip()
 def checked_dir(p,dev):
@@ -48,15 +52,25 @@ def main(root,profile):
     receipts=root/".antimony-native-source-receipts"
     if not os.path.lexists(receipts):receipts.mkdir(mode=0o700)
     checked_dir(receipts,dev);dest=src/m.RELPATH;receipt=receipts/(profile+".json")
-    def evidence():
+    def evidence(allow_prepared=False):
         s=checked_dir(dest,dev)
-        require(head(dest)==m.PIN,"Native source HEAD differs")
-        tree=subprocess.check_output(["git","-C",dest,"rev-parse","HEAD^{tree}"],text=True,timeout=10).strip()
+        actual=head(dest)
+        if actual!=m.PIN:
+            require(allowed_prepared(profile,actual,allow_prepared),
+                    "Native source HEAD differs")
+            require(subprocess.check_output(["git","-C",dest,"rev-parse","HEAD^{tree}"],text=True,timeout=10).strip()==RUST_PREPARED_TREE,
+                    "Prepared Rust source tree differs")
+            require(subprocess.run(["git","-C",dest,"merge-base","--is-ancestor",m.PIN,RUST_PREPARED],timeout=10).returncode==0,
+                    "Prepared Rust source has no original pinned ancestor")
+        # The already-owned base checkout receipt remains immutable. Only the
+        # exact reviewed later Rust commit/tree may satisfy a resume, never
+        # a different HEAD, and never a fresh receipt without an existing one.
+        tree=subprocess.check_output(["git","-C",dest,"rev-parse",m.PIN+"^{tree}"],text=True,timeout=10).strip()
         return {"profile":profile,"pin":m.PIN,"tree":tree,"device":dev,"inode":s.st_ino,
                 "path":m.RELPATH,"root_pin":m.ROOT_PIN}
     if os.path.lexists(receipt):
         # Receipts are same-owned installed source proofs, not permission to adopt an unrelated tree.
-        persist(receipt,evidence(),dev);m.health(boot)
+        persist(receipt,evidence(allow_prepared=True),dev);m.health(boot)
         print("stage=native-source-receipt-verified",profile,flush=True);return
     if os.path.lexists(dest):
         checked_dir(dest,dev)

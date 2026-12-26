@@ -15,4 +15,9 @@ class ProgressTest(unittest.TestCase):
         with self.assertRaises(ValueError):p.progress("llvm-native-source","third_party/llvm","a"*40,0,"stage=rust-native-source-deferred remaining=1")
     def test_unknown_success_no_retry(self):
         with self.assertRaises(ValueError):p.progress("llvm-native-source","third_party/llvm","a"*40,0,"success")
+    def test_prepared_rust_only_on_owned_resume(self):
+        self.assertTrue(p.allowed_prepared("rust-native-source",p.RUST_PREPARED,True))
+        self.assertFalse(p.allowed_prepared("rust-native-source",p.RUST_PREPARED,False))
+        self.assertFalse(p.allowed_prepared("llvm-native-source",p.RUST_PREPARED,True))
+        self.assertFalse(p.allowed_prepared("rust-native-source","x"*40,True))
 if __name__=="__main__":unittest.main()

@@ -131,3 +131,7 @@ The ARM64 vendor lane now begins with a serialized native verification job. Only
 ### Historical zero-object recovery isolated
 
 The two previously approved exact historical AMD64 interruption quarantines no longer execute as part of the legacy normal build phase. They are available only under the separate explicitly selected historical AMD64 repair workflow (defaults to no action and requires the exact legacy boot/owner/source and approved zero-object observations). It preserves the existing bounded historical checks and quarantines but never dispatches Chrome compilation; the regular build phase may resume only when separately requested. The fresh AMD64 lane remains free of these repair functions. An offline AST check verified that both quarantine calls are guarded by explicit repair-only phases; YAML/Bash/Python syntax passed. No repair or build was run.
+
+### Native source reuse after Rust preparation
+
+The native-source receipt reader now recognizes the one exact reviewed prepared Rust commit/tree only when the original native Rust checkout receipt already exists, verifies its pinned base ancestor, and keeps the original base-tree receipt immutable. A different HEAD/tree, other source profile or unowned prepared checkout is still rejected. Existing progress-driver fixtures and a new owned-only prepared-head fixture passed (six total); Python syntax checked. No host source mutation or checkout occurred.
