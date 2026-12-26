@@ -32,7 +32,6 @@ The DEB and RPM install to `/opt/antimony` under the package name `antimony-stab
 The release was built using the HIGH-MEM ARM64 runner; each architecture's DEB and RPM contain the same stripped browser executable. Package metadata, architecture, and checksums were verified in CI, and both AppImages were structurally verified against their respective packaged executables. The ARM64 DEB was installed and manually launched successfully on Ubuntu 26.10. This is not a claim that every package or platform has been launch-tested.
 
 ## Previous releases
-
 ### Previous prerelease (antimony-v156.0.8078.47-r1)
 
 | Package | Architecture | Size | SHA256 |
