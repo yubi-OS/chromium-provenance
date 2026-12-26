@@ -11,8 +11,8 @@ on:
       phase:
         description: Select normal provisioning or the original sync/resume lane
         type: choice
-        options: [sync, host-bootstrap, native-sources, host-inputs, source-metadata]
-        default: sync
+        options: [all, checkout, deps, host-tools, sync, host-bootstrap, native-sources, host-inputs, source-metadata]
+        default: all
         required: true
       git_probe_sd:
         description: 'Fetch the same small dependency into isolated scratch on the verified Ubuntu SD'
@@ -74,7 +74,21 @@ env:
   TSC_ARM64_SHA512: Qh4eU4/y3yDjnfjjyPYihMj5/ODIlmt+Bzu17OI+fiSRDW57QmU5SiN63exPRNJPKUzcc1INa1NXdrJ+MqHjUQ==
 
 jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Verify authorized ref and reject mixed diagnostic flags
+        env:
+          PHASE: ${{ inputs.phase }}
+          LEGACY_FLAGS: ${{ inputs.git_probe_sd || inputs.git_probe || inputs.probe_index_snapshot || inputs.probe_gitlinks || inputs.parse_root_deps || inputs.eval_deps || inputs.diagnostics_only || inputs.setup_only || inputs.git_only_resume || inputs.resume_ubuntu }}
+        run: |
+          test "$GITHUB_REPOSITORY" = yubi-OS/chromium-provenance
+          test "$GITHUB_REF" = refs/heads/main
+          if [[ "$PHASE" != sync ]]; then test "$LEGACY_FLAGS" = false; fi
   bounded-git-probe:
+    needs: scope
     if: github.ref == 'refs/heads/main' && inputs.phase == 'sync' && (inputs.git_probe || inputs.git_probe_sd)
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 3
@@ -128,6 +142,7 @@ jobs:
           printf '%s stage=git-fetch-complete pinned=%s boot=%s\n' "$(date -u +%FT%TZ)" "$actual" "$(cat /proc/sys/kernel/random/boot_id)"
 
   startup-diagnostics:
+    needs: scope
     if: github.ref == 'refs/heads/main' && inputs.phase == 'sync' && (inputs.diagnostics_only || inputs.eval_deps || inputs.parse_root_deps || inputs.probe_gitlinks || inputs.probe_index_snapshot) && !inputs.git_probe && !inputs.git_probe_sd
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 3
@@ -567,6 +582,7 @@ jobs:
           printf '%s boot=%s stage=index-probe-verified\n' "$(date -u +%FT%TZ)" "$boot"
 
   setup-probe:
+    needs: scope
     if: github.ref == 'refs/heads/main' && inputs.phase == 'sync' && inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.parse_root_deps && !inputs.probe_gitlinks && !inputs.probe_index_snapshot && !inputs.git_probe && !inputs.git_probe_sd
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 5
@@ -584,6 +600,7 @@ jobs:
           printf 'Runner %s passed job initialization. No checkout or sync was run.\n' "$ACTUAL_RUNNER"
 
   sync-and-gn:
+    needs: scope
     if: github.ref == 'refs/heads/main' && inputs.phase == 'sync' && !inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.parse_root_deps && !inputs.probe_gitlinks && !inputs.probe_index_snapshot && !inputs.git_probe && !inputs.git_probe_sd
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 600
@@ -924,7 +941,8 @@ jobs:
           retention-days: 7
           if-no-files-found: error
   bootstrap-native-packages:
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-bootstrap'
+    needs: [scope, fresh-checkout]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.fresh-checkout.result == 'success') || (inputs.phase == 'host-bootstrap' && needs.fresh-checkout.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 7
     steps:
@@ -939,7 +957,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/bootstrap-native-packages.sh
   bootstrap-gcc:
     needs: bootstrap-native-packages
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-bootstrap'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-bootstrap')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 15
     steps:
@@ -955,7 +973,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/bootstrap-gcc.sh
   bootstrap-cmake:
     needs: bootstrap-gcc
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-bootstrap'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-bootstrap')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 15
     steps:
@@ -971,7 +989,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/bootstrap-gcc.sh
   bootstrap-clang:
     needs: bootstrap-cmake
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-bootstrap'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-bootstrap')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 15
     steps:
@@ -987,7 +1005,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/bootstrap-gcc.sh
   bootstrap-llvm:
     needs: bootstrap-clang
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-bootstrap'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-bootstrap')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 15
     steps:
@@ -1002,7 +1020,8 @@ jobs:
           BOOTSTRAP_BATCH: llvm
         run: bash scripts/ci/consolidated_sync/bootstrap-gcc.sh
   host-pinned-node:
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    needs: [scope, fresh-host-tools]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.fresh-host-tools.result == 'success') || (inputs.phase == 'host-inputs' && needs.fresh-host-tools.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 15
     steps:
@@ -1016,7 +1035,7 @@ jobs:
 
   host-arm64-sysroot:
     needs: host-pinned-node
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 7
     steps:
@@ -1032,7 +1051,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-arm64-sysroot.sh
   host-clang-resources:
     needs: host-arm64-sysroot
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 6
     steps:
@@ -1048,7 +1067,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-clang-resources.sh
   host-cpython-support-0:
     needs: host-clang-resources
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 8
     steps:
@@ -1068,7 +1087,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-cpython-support-0.sh
   host-cpython-support-1:
     needs: host-cpython-support-0
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 8
     steps:
@@ -1088,7 +1107,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-cpython-support-0.sh
   host-cpython-support-2:
     needs: host-cpython-support-1
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 8
     steps:
@@ -1108,7 +1127,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-cpython-support-0.sh
   host-cpython-python3:
     needs: host-cpython-support-2
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 8
     steps:
@@ -1128,7 +1147,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-cpython-support-0.sh
   host-cpython-python3-11:
     needs: host-cpython-python3
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 8
     steps:
@@ -1148,7 +1167,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-cpython-support-0.sh
   host-cpython-verify:
     needs: host-cpython-python3-11
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 8
     steps:
@@ -1168,7 +1187,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-cpython-support-0.sh
   host-dawn-go-group-0:
     needs: host-cpython-verify
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 12
     steps:
@@ -1188,7 +1207,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-dawn-go-group-0.sh
   host-dawn-go-group-1:
     needs: host-dawn-go-group-0
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 12
     steps:
@@ -1208,7 +1227,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-dawn-go-group-0.sh
   host-dawn-go-group-2:
     needs: host-dawn-go-group-1
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 12
     steps:
@@ -1228,7 +1247,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-dawn-go-group-0.sh
   host-dawn-go-group-3:
     needs: host-dawn-go-group-2
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 12
     steps:
@@ -1248,7 +1267,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-dawn-go-group-0.sh
   host-dawn-go-group-4:
     needs: host-dawn-go-group-3
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 12
     steps:
@@ -1268,7 +1287,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-dawn-go-group-0.sh
   host-dawn-go-group-5:
     needs: host-dawn-go-group-4
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 12
     steps:
@@ -1288,7 +1307,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-dawn-go-group-0.sh
   host-dawn-go-verify:
     needs: host-dawn-go-group-5
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 12
     steps:
@@ -1308,7 +1327,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-dawn-go-group-0.sh
   host-devtools-esbuild:
     needs: host-dawn-go-verify
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 17
     steps:
@@ -1328,7 +1347,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-devtools-esbuild.sh
   host-devtools-node-0:
     needs: host-devtools-esbuild
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 17
     steps:
@@ -1348,7 +1367,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-devtools-esbuild.sh
   host-devtools-node-1:
     needs: host-devtools-node-0
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 17
     steps:
@@ -1368,7 +1387,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-devtools-esbuild.sh
   host-devtools-node-2:
     needs: host-devtools-node-1
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 17
     steps:
@@ -1388,7 +1407,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-devtools-esbuild.sh
   host-devtools-node-3:
     needs: host-devtools-node-2
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 17
     steps:
@@ -1408,7 +1427,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-devtools-esbuild.sh
   host-devtools-links:
     needs: host-devtools-node-3
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 17
     steps:
@@ -1428,7 +1447,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-devtools-esbuild.sh
   host-devtools-verify:
     needs: host-devtools-links
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 17
     steps:
@@ -1448,7 +1467,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-devtools-esbuild.sh
   host-root-npm-node-0:
     needs: host-devtools-verify
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 17
     steps:
@@ -1468,7 +1487,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-root-npm-node-0.sh
   host-root-npm-node-1:
     needs: host-root-npm-node-0
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 17
     steps:
@@ -1488,7 +1507,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-root-npm-node-0.sh
   host-root-npm-node-2:
     needs: host-root-npm-node-1
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 17
     steps:
@@ -1508,7 +1527,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-root-npm-node-0.sh
   host-root-npm-node-3:
     needs: host-root-npm-node-2
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 17
     steps:
@@ -1528,7 +1547,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-root-npm-node-0.sh
   host-root-npm-verify:
     needs: host-root-npm-node-3
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 17
     steps:
@@ -1548,7 +1567,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/host-root-npm-node-0.sh
   host-variation-seed:
     needs: host-root-npm-verify
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 8
     steps:
@@ -1566,7 +1585,8 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: bash scripts/ci/consolidated_sync/host-variation-seed.sh
   source-dawn-metadata:
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'source-metadata'
+    needs: [scope, host-variation-seed]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.host-variation-seed.result == 'success') || (inputs.phase == 'source-metadata' && needs.host-variation-seed.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 6
     steps:
@@ -1582,7 +1602,7 @@ jobs:
         run: bash scripts/ci/consolidated_sync/source-dawn-metadata.sh
   source-full-overlay:
     needs: source-dawn-metadata
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'source-metadata'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'source-metadata')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 6
     steps:
@@ -1597,7 +1617,8 @@ jobs:
           GIT_OPTIONAL_LOCKS: '0'
         run: bash scripts/ci/consolidated_sync/source-full-overlay.sh
   source-rust-native-source:
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-sources'
+    needs: [scope, fresh-gclient]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.fresh-gclient.result == 'success') || (inputs.phase == 'native-sources' && needs.fresh-gclient.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 360
     steps:
@@ -1613,7 +1634,7 @@ jobs:
 
   source-llvm-native-source:
     needs: source-rust-native-source
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-sources'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'native-sources')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 360
     steps:
@@ -1629,7 +1650,7 @@ jobs:
 
   source-crubit-native-source:
     needs: source-llvm-native-source
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-sources'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'native-sources')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 360
     steps:
@@ -1645,7 +1666,7 @@ jobs:
 
   source-bindgen-native-source:
     needs: source-crubit-native-source
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-sources'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'native-sources')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 360
     steps:
@@ -1661,7 +1682,7 @@ jobs:
 
   source-crubit-abseil-source:
     needs: source-bindgen-native-source
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-sources'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'native-sources')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 360
     steps:
@@ -1677,7 +1698,7 @@ jobs:
 
   source-rust-submodules:
     needs: source-crubit-abseil-source
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-sources'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'native-sources')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 360
     strategy:
@@ -1698,7 +1719,7 @@ jobs:
 
   source-tpde-submodules:
     needs: source-rust-submodules
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-sources'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'native-sources')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 360
     strategy:
@@ -1718,7 +1739,7 @@ jobs:
         run: python3 -I -B scripts/ci/provision_native_source.py /srv/chromium-ci/chromium-build "$PROFILE"
   source-host-llvm-sysroot:
     needs: source-tpde-submodules
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-sources'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'native-sources')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 135
     steps:
@@ -1734,3 +1755,69 @@ jobs:
           GIT_CONFIG_GLOBAL: /dev/null
         shell: bash
         run: bash scripts/ci/consolidated_sync/native-host-sysroot.sh
+
+  fresh-checkout:
+    needs: scope
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'checkout')
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 600
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: fresh checkout
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+          PHASE: 'checkout'
+        run: bash scripts/ci/consolidated_sync/fresh-materialize.sh
+  fresh-gclient:
+    needs: [scope, bootstrap-llvm]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.bootstrap-llvm.result == 'success') || (inputs.phase == 'deps' && needs.bootstrap-llvm.result == 'skipped'))
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 600
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: fresh gclient
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+          PHASE: 'deps'
+        run: bash scripts/ci/consolidated_sync/fresh-materialize.sh
+  fresh-host-tools:
+    needs: [scope, source-host-llvm-sysroot]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.source-host-llvm-sysroot.result == 'success') || (inputs.phase == 'host-tools' && needs.source-host-llvm-sysroot.result == 'skipped'))
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: fresh host tools
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+        run: bash scripts/ci/consolidated_sync/fresh-host-tools.sh
+  all-completed:
+    needs: [scope, bootstrap-native-packages, bootstrap-gcc, bootstrap-cmake, bootstrap-clang, bootstrap-llvm, host-pinned-node, host-arm64-sysroot, host-clang-resources, host-cpython-support-0, host-cpython-support-1, host-cpython-support-2, host-cpython-python3, host-cpython-python3-11, host-cpython-verify, host-dawn-go-group-0, host-dawn-go-group-1, host-dawn-go-group-2, host-dawn-go-group-3, host-dawn-go-group-4, host-dawn-go-group-5, host-dawn-go-verify, host-devtools-esbuild, host-devtools-node-0, host-devtools-node-1, host-devtools-node-2, host-devtools-node-3, host-devtools-links, host-devtools-verify, host-root-npm-node-0, host-root-npm-node-1, host-root-npm-node-2, host-root-npm-node-3, host-root-npm-verify, host-variation-seed, source-dawn-metadata, source-full-overlay, source-rust-native-source, source-llvm-native-source, source-crubit-native-source, source-bindgen-native-source, source-crubit-abseil-source, source-rust-submodules, source-tpde-submodules, source-host-llvm-sysroot, fresh-checkout, fresh-gclient, fresh-host-tools]
+    if: always() && inputs.phase == 'all'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: All normal sync jobs must succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json,os
+          results=json.loads(os.environ['RESULTS'])
+          if not results or any(v['result']!='success' for v in results.values()):
+              raise SystemExit("Normal source provisioning incomplete")
+          print("All normal source provisioning stages completed")
+          PY

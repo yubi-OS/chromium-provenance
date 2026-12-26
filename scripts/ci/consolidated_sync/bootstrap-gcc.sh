@@ -68,6 +68,7 @@ allowed=(
     pkgconf=2.5.1-4
     pkg-config=2.5.1-4
     zlib1g-dev=1:1.3.dfsg+really1.3.2-3ubuntu1.1
+    libssl-dev=4.0.3-1ubuntu1
 )
 plan=$(timeout --kill-after=2s 25s apt-get "${apt_opts[@]}" --simulate install "${top[@]}")
 pending=$(printf '%s\n' "${allowed[@]}" | timeout 10s python3 -I -B -c '

@@ -19,6 +19,7 @@ def schedule(w,phase,bad=None,repo="yubi-OS/chromium-provenance",ref="refs/heads
                 expr=expr.replace("always()","True").replace("cancelled()","False")
                 expr=expr.replace("github.repository",repr(repo)).replace("github.ref",repr(ref)).replace("inputs.phase",repr(phase))
                 expr=re.sub(r"needs\.([\w-]+)\.result",lambda match:repr(result[match.group(1)]),expr)
+                expr=re.sub(r"inputs\.[\w-]+","False",expr)
                 expr=expr.replace("&&"," and ").replace("||"," or ")
                 expr=re.sub(r"!(?!=)"," not ",expr).strip()
                 expr=re.sub(r"\btrue\b","True",expr).replace(" false"," False")
@@ -62,4 +63,26 @@ class ReleaseGraph(unittest.TestCase):
             r=schedule(workflow(name),"all",bad="scope",ref="refs/heads/other")
             self.assertEqual(r["all-completed"],"failure")
             self.assertTrue(all(v=="skipped" for n,v in r.items() if n not in {"scope","all-completed"}))
+    def test_sync_all(self):
+        w=workflow("arm64-chromium-sync.yml")
+        self.assertEqual(w["on"]["workflow_dispatch"]["inputs"]["phase"]["default"],"all")
+        r=schedule(w,"all")
+        legacy={"bounded-git-probe","startup-diagnostics","setup-probe","sync-and-gn"}
+        self.assertEqual({k for k,v in r.items() if v=="skipped"},legacy)
+        self.assertTrue(all(v=="success" for k,v in r.items() if k not in legacy),r)
+        self.assertEqual(schedule(w,"all",bad="fresh-gclient")["all-completed"],"failure")
+        self.assertEqual(schedule(w,"all",bad="source-full-overlay")["all-completed"],"failure")
+    def test_sync_manual_phases(self):
+        w=workflow("arm64-chromium-sync.yml")
+        cases={"checkout":"fresh-checkout","deps":"fresh-gclient","host-tools":"fresh-host-tools",
+               "host-bootstrap":"bootstrap-llvm","native-sources":"source-host-llvm-sysroot",
+               "host-inputs":"host-variation-seed","source-metadata":"source-full-overlay",
+               "sync":"sync-and-gn"}
+        for phase,last in cases.items():
+            r=schedule(w,phase)
+            self.assertEqual(r[last],"success",(phase,r))
+            self.assertEqual(r["all-completed"],"skipped")
+        r=schedule(w,"all",bad="scope",ref="refs/heads/other")
+        self.assertEqual(r["all-completed"],"failure")
+        self.assertTrue(all(v=="skipped" for n,v in r.items() if n not in {"scope","all-completed"}),r)
 if __name__=="__main__":unittest.main()
