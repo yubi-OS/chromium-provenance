@@ -82,12 +82,16 @@ packaging/appimage/          AppArmor profile for the AppImage
 
 ## Build and CI
 
-The arm64 Chromium build runs on the org's self-hosted ARM64 runner (`HIGH-MEM`), and the amd64 build is cross-compiled from the same tree. Two manually dispatched workflows drive it:
+The ARM64 Chromium build runs on the org’s self-hosted ARM64 runner (`HIGH-MEM`), and the AMD64 build is cross-compiled from the same tree. The normal release path is four manually dispatched workflows, each defaulting to `all`. Dispatch in order, waiting for each verified successful result before dispatching the next:
 
-- `arm64-chromium-sync.yml` checks out the commit in `PINNED.md` under `/mnt/extended/chromium-build`, syncs DEPS without hooks, stages the aarch64 host tools that DEPS still ships as x86-64 (node, tsc), and runs a `gn gen` smoke check.
-- `arm64-chromium-build.yml` applies `patches/patches-159/` strictly, builds or restores the native aarch64 LLVM/Rust/bindgen/Crubit toolchain, and builds `chrome-release` (arm64 chrome + deb + rpm), `content_shell`, or `amd64-release` (x64 cross chrome + deb + rpm). Release args live in `docs/arm64-release-args.gn` and `docs/amd64-release-args.gn`.
+1. `arm64-chromium-sync.yml` — pin checkout, materialize source and native host prerequisites, and verify all 43 reviewed patches.
+2. `chromium-guarded-arm64-release.yml` — stage native LLVM/Rust/auxiliary tools, configure and build Chrome, package and verify native DEB/RPM.
+3. `chromium-guarded-amd64-release.yml` — verify native output, prepare the AMD64 target, configure/build, package and verify cross-built DEB/RPM.
+4. `antimony-package-upload.yml` — build or verify both AppImages, validate all six binaries and checksums, and create an unpublished draft using an unused release tag.
 
-See [ARM64 CI](docs/arm64-linux-ci.md) for the toolchain history. The amd64 cross setup notes (`docs/amd64-cross-build.md`) are carried inside the Chromium patch series, not in this repo. GitHub-hosted CI on this repo validates the policy engine and the verifier.
+Do not enqueue all four at once; the shared high-memory runner concurrency group is a single-writer guard, not a workflow ordering mechanism. Explicit resume phases retain exact receipt checks. Separately scoped diagnostics and recovery workflows are not part of the ordinary four-dispatch route. Superseded workflow definitions are preserved byte-for-byte in [the CI workflow archive](docs/ci-workflow-archive/). GitHub-hosted push/PR CI still validates the policy engine and the verifier independently.
+
+See [the consolidation runbook](docs/four-workflow-consolidation.md) for prerequisites, preserved evidence and validation status. The source consolidation has offline tests; a new complete clean-host replay is not yet verified. [ARM64 CI history](docs/arm64-linux-ci.md) documents the earlier workflow sequence. The pinned GN argument files remain `docs/arm64-release-args.gn` and `docs/amd64-release-args.gn`.
 
 ## Known gaps
 

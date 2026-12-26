@@ -1,0 +1,325 @@
+{
+  "schema": 1,
+  "source_commit": "4b28019fb993c222ba4dfb08e17b401d8aa6be19",
+  "purpose": "Byte-identical inactive workflow definitions; not executable entrypoints.",
+  "archived": [
+    {
+      "name": "chromium-arm64-sysroot-staging.yml",
+      "blob_sha": "6a7706e771b24001da3f329c6fb9734f41e693fd",
+      "archive": "docs/ci-workflow-archive/chromium-arm64-sysroot-staging.yml",
+      "replacement": "sync"
+    },
+    {
+      "name": "chromium-bounded-arm64-bootstrap.yml",
+      "blob_sha": "0c864c4fc349c30d1e87c02a3a4d9c1d0e70f518",
+      "archive": "docs/ci-workflow-archive/chromium-bounded-arm64-bootstrap.yml",
+      "replacement": "sync"
+    },
+    {
+      "name": "chromium-clang-resource-staging.yml",
+      "blob_sha": "3baef7020ddbec882ab122c1e38ae488e697c6ed",
+      "archive": "docs/ci-workflow-archive/chromium-clang-resource-staging.yml",
+      "replacement": "sync"
+    },
+    {
+      "name": "chromium-devtools-node-modules-staging.yml",
+      "blob_sha": "9032d682b3c752150a40ebfb6cbeab9c4a9511ac",
+      "archive": "docs/ci-workflow-archive/chromium-devtools-node-modules-staging.yml",
+      "replacement": "sync"
+    },
+    {
+      "name": "chromium-guarded-amd64-clang-resources.yml",
+      "blob_sha": "c2ba50733567bb035842e6448c9e7cb4564c1974",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-amd64-clang-resources.yml",
+      "replacement": "amd64"
+    },
+    {
+      "name": "chromium-guarded-amd64-rust-std.yml",
+      "blob_sha": "5ef27e9a9b36c72e6787101c3d2e4c44a5aa2e5f",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-amd64-rust-std.yml",
+      "replacement": "amd64"
+    },
+    {
+      "name": "chromium-guarded-amd64-sysroot.yml",
+      "blob_sha": "ce29b7e22f3269f7123fbbd1b66a64bc9c1cf99c",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-amd64-sysroot.yml",
+      "replacement": "amd64"
+    },
+    {
+      "name": "chromium-guarded-cpython-arm64.yml",
+      "blob_sha": "df4539725e85b07a84c5aebdc2ff428380a8cf9f",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-cpython-arm64.yml",
+      "replacement": "sync"
+    },
+    {
+      "name": "chromium-guarded-dawn-go-arm64.yml",
+      "blob_sha": "1ca488c7c5f80e82303c5f391acdcd595cd6bd6b",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-dawn-go-arm64.yml",
+      "replacement": "sync"
+    },
+    {
+      "name": "chromium-guarded-dawn-metadata.yml",
+      "blob_sha": "324a72a2d0f8276ea404cef4bfd284e68c795ffe",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-dawn-metadata.yml",
+      "replacement": "sync"
+    },
+    {
+      "name": "chromium-guarded-devtools-bundle-inputs.yml",
+      "blob_sha": "83d358c092cc2a736c1db1be15c8fbb05dc0c78e",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-devtools-bundle-inputs.yml",
+      "replacement": "sync"
+    },
+    {
+      "name": "chromium-guarded-native-arm64-clang-resources-crt.yml",
+      "blob_sha": "7cff04bfda4b99ac23f22a6cc08b21a6d32e6d52",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-native-arm64-clang-resources-crt.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-guarded-native-arm64-clang-resources.yml",
+      "blob_sha": "da93810647553460dcd2881d8e2ff6806251b354",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-native-arm64-clang-resources.yml",
+      "replacement": "historical-superseded"
+    },
+    {
+      "name": "chromium-guarded-native-aux-archive-staging.yml",
+      "blob_sha": "e50f5aa60fe5ccc63e694cf26d5e497aab53ef80",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-native-aux-archive-staging.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-guarded-native-bindgen-install.yml",
+      "blob_sha": "e871eb5b304f9440e5831f2f6a3a11561dfa6688",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-native-bindgen-install.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-guarded-native-clang-format.yml",
+      "blob_sha": "5cff09367adbb6f4c05b7cf9a9a2f5e5d467768a",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-native-clang-format.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-guarded-native-crubit-install.yml",
+      "blob_sha": "3d3af29987d3ae6d415d31938645d6d207781e02",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-native-crubit-install.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-guarded-native-llvm-a2.yml",
+      "blob_sha": "b6a5889390e97268d6e0f66d60ccd6c13a3d99d0",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-native-llvm-a2.yml",
+      "replacement": "historical-superseded"
+    },
+    {
+      "name": "chromium-guarded-native-metagen-libclang.yml",
+      "blob_sha": "1f22f33622ce35e646218f02728f461507bba62f",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-native-metagen-libclang.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-guarded-native-rust-b-host-parallel.yml",
+      "blob_sha": "017d203ecb9809ec7d47452fa25cfe87dd9e082b",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-native-rust-b-host-parallel.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-guarded-native-rust-b.yml",
+      "blob_sha": "8730eb414a0e4042b0d4599a706a7a4215f0104d",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-native-rust-b.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-guarded-native-rust-cd.yml",
+      "blob_sha": "1391d235f47fb5931df86ab5d5bab444857db495",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-native-rust-cd.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-guarded-native-rust-patch.yml",
+      "blob_sha": "a8020e49568654cd42c51197a809cb0ee83833a3",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-native-rust-patch.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-guarded-native-source-metadata.yml",
+      "blob_sha": "d6acb4edabfb96c5014a2ef4ef555c130bd9232e",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-native-source-metadata.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-guarded-native-vendor-batch.yml",
+      "blob_sha": "ef4b279932438e1f026efecf44b9a46fc717796f",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-native-vendor-batch.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-guarded-native-vendor-closure.yml",
+      "blob_sha": "9ebd7bf550c72515357901440d9ebf2cbdabf25d",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-native-vendor-closure.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-guarded-native-vendor-revalidate.yml",
+      "blob_sha": "d5302b63e93a92b2d82495578a979ef80a2b4607",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-native-vendor-revalidate.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-guarded-native-vendor-tranche.yml",
+      "blob_sha": "91e9e83a88b39757e9821b2ab3269b855a69d584",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-native-vendor-tranche.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-guarded-official-node-arm64.yml",
+      "blob_sha": "2140e76ca46ae0fc2462a57b90359b0bc8e4fe92",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-official-node-arm64.yml",
+      "replacement": "historical-superseded"
+    },
+    {
+      "name": "chromium-guarded-packaging-prereq-install.yml",
+      "blob_sha": "2cc718f76f7b563428fafceebd49b28e7457c41b",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-packaging-prereq-install.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-guarded-pinned-node-arm64.yml",
+      "blob_sha": "7c85fdeb3eea2ebce90252f30f18209c26386065",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-pinned-node-arm64.yml",
+      "replacement": "sync"
+    },
+    {
+      "name": "chromium-guarded-root-node-modules.yml",
+      "blob_sha": "ba0b57ebf1a2e7f8a96895cb59e879491d0b22ee",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-root-node-modules.yml",
+      "replacement": "sync"
+    },
+    {
+      "name": "chromium-guarded-rust-vendor-staging.yml",
+      "blob_sha": "ff99a4046deb914f7d1a8fc5fcc088f7c3e6d4ad",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-rust-vendor-staging.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-guarded-source-preparation.yml",
+      "blob_sha": "7b4865a4e853fa6e9ccef126b73acdca9bb70a4f",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-source-preparation.yml",
+      "replacement": "sync"
+    },
+    {
+      "name": "chromium-guarded-variation-seed.yml",
+      "blob_sha": "4b51f8c322f1a8c62770e392875937447750f4ae",
+      "archive": "docs/ci-workflow-archive/chromium-guarded-variation-seed.yml",
+      "replacement": "sync"
+    },
+    {
+      "name": "chromium-hosted-native-git-vendor.yml",
+      "blob_sha": "205fb34ad5dde38d1889d6aaff593b38258bb711",
+      "archive": "docs/ci-workflow-archive/chromium-hosted-native-git-vendor.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-hosted-native-locked-crates.yml",
+      "blob_sha": "bbaa0a0503fd9407a5922b98fe243888bd10a322",
+      "archive": "docs/ci-workflow-archive/chromium-hosted-native-locked-crates.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-hosted-normalized-registry-vendor.yml",
+      "blob_sha": "e1010ab0a058d801b020faf231afed4cd317cea4",
+      "archive": "docs/ci-workflow-archive/chromium-hosted-normalized-registry-vendor.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-hosted-rust-patch-payload.yml",
+      "blob_sha": "6a07da62096ef54dc132768e3725279a93703a22",
+      "archive": "docs/ci-workflow-archive/chromium-hosted-rust-patch-payload.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-hosted-rust-vendor.yml",
+      "blob_sha": "803515583ad599873a6df9ffe0fc7e034e923513",
+      "archive": "docs/ci-workflow-archive/chromium-hosted-rust-vendor.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "chromium-measured-native-base-staging.yml",
+      "blob_sha": "09433a9c1d0ee49090d30b8e5c182d502be9be24",
+      "archive": "docs/ci-workflow-archive/chromium-measured-native-base-staging.yml",
+      "replacement": "sync"
+    },
+    {
+      "name": "chromium-measured-rust-submodule-staging.yml",
+      "blob_sha": "05238309b04536bb08e9061284f934507a57ce14",
+      "archive": "docs/ci-workflow-archive/chromium-measured-rust-submodule-staging.yml",
+      "replacement": "sync"
+    },
+    {
+      "name": "chromium-native-host-prerequisites.yml",
+      "blob_sha": "ac131e03ff554a9849d65adf6b48f80e6c377413",
+      "archive": "docs/ci-workflow-archive/chromium-native-host-prerequisites.yml",
+      "replacement": "sync"
+    },
+    {
+      "name": "chromium-native-host-sysroot-staging.yml",
+      "blob_sha": "1ee707cade841d55b5a64be1ce46e43c547adbba",
+      "archive": "docs/ci-workflow-archive/chromium-native-host-sysroot-staging.yml",
+      "replacement": "sync"
+    },
+    {
+      "name": "chromium-pinned-host-tool-staging.yml",
+      "blob_sha": "f1df41a71c95fdc6a498dda69caf9b41c38ed4bf",
+      "archive": "docs/ci-workflow-archive/chromium-pinned-host-tool-staging.yml",
+      "replacement": "sync"
+    },
+    {
+      "name": "chromium-rust-beta-cache.yml",
+      "blob_sha": "80c76adf4ff9fec05b5a319400a2ce9f7bdf612c",
+      "archive": "docs/ci-workflow-archive/chromium-rust-beta-cache.yml",
+      "replacement": "arm64"
+    },
+    {
+      "name": "arm64-chromium-build.yml",
+      "blob_sha": "c2412464372c804e0bce0cdb946cbad96d4b7894",
+      "archive": "docs/ci-workflow-archive/arm64-chromium-build.yml",
+      "replacement": "legacy 153 / combined builder"
+    },
+    {
+      "name": "release-content-shell.yml",
+      "blob_sha": "ac0aabde78c4d00941ad94023ca026eee35cfe51",
+      "archive": "docs/ci-workflow-archive/release-content-shell.yml",
+      "replacement": "legacy 153 / combined builder"
+    }
+  ],
+  "retained_special": [
+    {
+      "file": "arm64-chromium-dependency-manifest.yml",
+      "classification": "read-only planning diagnostic"
+    },
+    {
+      "file": "arm64-chromium-dependency-recovery.yml",
+      "classification": "conditional recovery only"
+    },
+    {
+      "file": "chromium-bounded-dawn-recovery.yml",
+      "classification": "conditional recovery only"
+    },
+    {
+      "file": "chromium-bounded-devtools-recovery.yml",
+      "classification": "conditional recovery only"
+    },
+    {
+      "file": "chromium-measured-dawn-child-recovery.yml",
+      "classification": "conditional recovery only"
+    },
+    {
+      "file": "chromium-measured-large-recovery.yml",
+      "classification": "conditional recovery only"
+    },
+    {
+      "file": "chromium-guarded-native-llvm-arm64-resume.yml",
+      "classification": "conditional recovery only"
+    }
+  ]
+}
