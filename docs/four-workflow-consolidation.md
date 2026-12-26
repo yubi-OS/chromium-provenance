@@ -135,3 +135,14 @@ The two previously approved exact historical AMD64 interruption quarantines no l
 ### Native source reuse after Rust preparation
 
 The native-source receipt reader now recognizes the one exact reviewed prepared Rust commit/tree only when the original native Rust checkout receipt already exists, verifies its pinned base ancestor, and keeps the original base-tree receipt immutable. A different HEAD/tree, other source profile or unowned prepared checkout is still rejected. Existing progress-driver fixtures and a new owned-only prepared-head fixture passed (six total); Python syntax checked. No host source mutation or checkout occurred.
+
+### Four-workflow operating order and upload gate
+
+Dispatch `all` in this exact order, waiting for each predecessor's verified successful conclusion before dispatching the next:
+
+1. `arm64-chromium-sync.yml`
+2. `chromium-guarded-arm64-release.yml`
+3. `chromium-guarded-amd64-release.yml`
+4. `antimony-package-upload.yml` (choose an unused draft tag; nothing is automatically published).
+
+Do not queue all four concurrently. The shared `chromium-high-mem` concurrency group prevents simultaneous writers, not ordering; the default pending slot can replace an earlier queued run ([GitHub Actions concurrency documentation](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)). Each successor still verifies its actual input receipts. The upload workflow now has the same hosted repo/ref scope gate as the other three, so a wrong-ref dispatch fails explicitly instead of succeeding via a skip. All nine offline DAG checks passed including upload all/appimages/draft and wrong-ref rejection. No live draft or workflow dispatch.

@@ -96,4 +96,10 @@ class ReleaseGraph(unittest.TestCase):
         r=schedule(w,"all",bad="vendor-check")
         self.assertEqual(r["all-completed"],"failure")
         self.assertEqual(r["vendor-registry"],"skipped")
+    def test_upload_scope_and_default(self):
+        w=workflow("antimony-package-upload.yml")
+        self.assertEqual(w["on"]["workflow_dispatch"]["inputs"]["phase"]["default"],"all")
+        for p in ("all","appimages","draft"):
+            self.assertEqual(schedule(w,p),{"scope":"success","package":"success"})
+        self.assertEqual(schedule(w,"all",bad="scope",ref="refs/heads/other"),{"scope":"failure","package":"skipped"})
 if __name__=="__main__":unittest.main()
