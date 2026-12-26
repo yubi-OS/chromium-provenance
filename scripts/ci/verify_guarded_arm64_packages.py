@@ -111,45 +111,54 @@ def main(out,boot):
     if built.get('plan_sha256')!=hashfile(owner,dev) or built.get('gn_receipt_sha256')!=hashfile(proof,dev) or set(built.get('packages',{}))!={d.name,r.name}:
         raise ValueError('Verified build completion receipt missing or differs')
     result={'plan_sha256':hashfile(owner,dev),'gn_receipt_sha256':hashfile(proof,dev),'build_receipt_sha256':hashfile(bpath,dev),'version':VERSION,'packages':{}}
-    transition=out/'.antimony-arm64-release-node-transition.json'
-    if os.path.lexists(transition):
-        regular(transition,dev)
-        tr=json.loads(transition.read_text())
-        if (tr.get('original_plan_sha256')!=result['plan_sha256'] or tr.get('gn_receipt_sha256')!=result['gn_receipt_sha256']
-                or tr.get('old_node_sha256')!='bb1497bdf93ca44251a2eaaff4fd128d3950b2ca433deba0ad9e16fbd7f24ed5'
-                or tr.get('new_node_sha256')!='3e53e5ff5eaa922f1b4308312d50da9091db62d40b87716ad36c60b347e7f984'
-                or built.get('node_transition_sha256')!=hashfile(transition,dev)):
-            raise ValueError('Node transition receipt differs from build proof')
-        result['node_transition_sha256']=hashfile(transition,dev)
-        if result['node_transition_sha256']!='d82e66db41453c13af83055c6b87db8547e93dd4c5345af54bcf7734f41835a4':
-            raise ValueError('Prior Node transition receipt differs')
-        pinned=out/'.antimony-arm64-release-pinned-node-transition.json'
-        regular(pinned,dev)
-        ptr=json.loads(pinned.read_text())
-        if (ptr.get('original_plan_sha256')!=result['plan_sha256'] or ptr.get('gn_receipt_sha256')!=result['gn_receipt_sha256']
-                or ptr.get('previous_transition_sha256')!=result['node_transition_sha256']
-                or ptr.get('old_node_sha256')!='bb1497bdf93ca44251a2eaaff4fd128d3950b2ca433deba0ad9e16fbd7f24ed5'
-                or ptr.get('previous_node_sha256')!='3e53e5ff5eaa922f1b4308312d50da9091db62d40b87716ad36c60b347e7f984'
-                or ptr.get('new_node_sha256')!='1d85dcfd413b46869a6b34072bdb91e429df128bf8c3381d2dbd57b0f29da225'
-                or built.get('pinned_node_transition_sha256')!=hashfile(pinned,dev)):
-            raise ValueError('Pinned Node transition receipt differs from build proof')
-        result['pinned_node_transition_sha256']=hashfile(pinned,dev)
-    elif 'node_transition_sha256' in built or 'pinned_node_transition_sha256' in built or os.path.lexists(out/'.antimony-arm64-release-pinned-node-transition.json'):
-        raise ValueError('Missing Node transition evidence')
-    chip=out/'.antimony-arm64-chip-source-transition.json'
-    regular(chip,dev)
-    chip_record=json.loads(chip.read_text())
-    chip_sha=hashfile(chip,dev)
-    if (chip_sha!=built.get('chip_source_transition_sha256')
-            or chip_record.get('baseline_tree')!='499a4c36f2d7f6984b7dab568d1bfc47448907a9'
-            or chip_record.get('plan_sha256')!=result['plan_sha256']
-            or chip_record.get('gn_receipt_sha256')!=result['gn_receipt_sha256']
-            or chip_record.get('pinned_node_transition_sha256')!=result.get('pinned_node_transition_sha256')
-            or chip_record.get('patch_sha256')!='bd2d0bbba1682dbef1516e2e51f91e3e77351d564a936c46b1de78e56e297ce3'
-            or chip_record.get('new_blob')!='6c6fc2fc4b8e726f5f91e98237eaef297164b211'
-            or hashfile(out.parents[1]/'chrome/browser/ui/views/location_bar/provenance_chip_view.cc',dev)!='f31acb9dca401ea4756cbbe71d11d6d77930f64c84fa102d3e64b056aab71634'):
-        raise ValueError('Chip source transition differs from build proof')
-    result['chip_source_transition_sha256']=chip_sha
+    if plan.get('toolchain',{}).get('schema')=='fresh-native-seal-v1':
+        import importlib.util
+        spec=importlib.util.spec_from_file_location('package_boundary',Path(__file__).resolve().with_name('guarded_release_package_boundary.py'))
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        boundary=module.base(out,dev)
+        if any(built.get(k)!=h for k,h in boundary.items()) or any(k in built for k in ('chip_source_transition_sha256','node_transition_sha256','pinned_node_transition_sha256')):
+            raise ValueError('Fresh package proof differs from source/owner boundary')
+        result['source_overlay_receipt_sha256']=boundary['source_overlay_receipt_sha256']
+    else:
+        transition=out/'.antimony-arm64-release-node-transition.json'
+        if os.path.lexists(transition):
+            regular(transition,dev)
+            tr=json.loads(transition.read_text())
+            if (tr.get('original_plan_sha256')!=result['plan_sha256'] or tr.get('gn_receipt_sha256')!=result['gn_receipt_sha256']
+                    or tr.get('old_node_sha256')!='bb1497bdf93ca44251a2eaaff4fd128d3950b2ca433deba0ad9e16fbd7f24ed5'
+                    or tr.get('new_node_sha256')!='3e53e5ff5eaa922f1b4308312d50da9091db62d40b87716ad36c60b347e7f984'
+                    or built.get('node_transition_sha256')!=hashfile(transition,dev)):
+                raise ValueError('Node transition receipt differs from build proof')
+            result['node_transition_sha256']=hashfile(transition,dev)
+            if result['node_transition_sha256']!='d82e66db41453c13af83055c6b87db8547e93dd4c5345af54bcf7734f41835a4':
+                raise ValueError('Prior Node transition receipt differs')
+            pinned=out/'.antimony-arm64-release-pinned-node-transition.json'
+            regular(pinned,dev)
+            ptr=json.loads(pinned.read_text())
+            if (ptr.get('original_plan_sha256')!=result['plan_sha256'] or ptr.get('gn_receipt_sha256')!=result['gn_receipt_sha256']
+                    or ptr.get('previous_transition_sha256')!=result['node_transition_sha256']
+                    or ptr.get('old_node_sha256')!='bb1497bdf93ca44251a2eaaff4fd128d3950b2ca433deba0ad9e16fbd7f24ed5'
+                    or ptr.get('previous_node_sha256')!='3e53e5ff5eaa922f1b4308312d50da9091db62d40b87716ad36c60b347e7f984'
+                    or ptr.get('new_node_sha256')!='1d85dcfd413b46869a6b34072bdb91e429df128bf8c3381d2dbd57b0f29da225'
+                    or built.get('pinned_node_transition_sha256')!=hashfile(pinned,dev)):
+                raise ValueError('Pinned Node transition receipt differs from build proof')
+            result['pinned_node_transition_sha256']=hashfile(pinned,dev)
+        elif 'node_transition_sha256' in built or 'pinned_node_transition_sha256' in built or os.path.lexists(out/'.antimony-arm64-release-pinned-node-transition.json'):
+            raise ValueError('Missing Node transition evidence')
+        chip=out/'.antimony-arm64-chip-source-transition.json'
+        regular(chip,dev)
+        chip_record=json.loads(chip.read_text())
+        chip_sha=hashfile(chip,dev)
+        if (chip_sha!=built.get('chip_source_transition_sha256')
+                or chip_record.get('baseline_tree')!='499a4c36f2d7f6984b7dab568d1bfc47448907a9'
+                or chip_record.get('plan_sha256')!=result['plan_sha256']
+                or chip_record.get('gn_receipt_sha256')!=result['gn_receipt_sha256']
+                or chip_record.get('pinned_node_transition_sha256')!=result.get('pinned_node_transition_sha256')
+                or chip_record.get('patch_sha256')!='bd2d0bbba1682dbef1516e2e51f91e3e77351d564a936c46b1de78e56e297ce3'
+                or chip_record.get('new_blob')!='6c6fc2fc4b8e726f5f91e98237eaef297164b211'
+                or hashfile(out.parents[1]/'chrome/browser/ui/views/location_bar/provenance_chip_view.cc',dev)!='f31acb9dca401ea4756cbbe71d11d6d77930f64c84fa102d3e64b056aab71634'):
+            raise ValueError('Chip source transition differs from build proof')
+        result['chip_source_transition_sha256']=chip_sha
     with tempfile.TemporaryDirectory(dir='/dev/shm',prefix='antimony-package-verify-') as td:
         td=Path(td)
         for p,fn,meta in ((d,inner_deb,deb),(r,inner_rpm,dict(zip(['name','version','release','arch'],fields)))):
@@ -160,6 +169,8 @@ def main(out,boot):
             if hashfile(p,dev)!=before:raise ValueError('Package changed while verifying')
             result['packages'][p.name]={'sha256':before,'bytes':p.stat().st_size,'metadata':meta,'inner_chrome_sha256':inner}
             tmp.unlink()
+    if result['packages'][d.name]['inner_chrome_sha256']!=result['packages'][r.name]['inner_chrome_sha256']:
+        raise ValueError('DEB and RPM contain different browser binaries')
     health(boot)
     data=(json.dumps(result,sort_keys=True,separators=(',',':'))+'\n').encode()
     receipt=out/'.antimony-arm64-packages-verified.json'

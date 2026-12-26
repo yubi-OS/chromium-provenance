@@ -83,9 +83,33 @@ def pkg_record(out, kind, dev):
     return {'sha256': digest(path, dev), 'bytes': s.st_size}
 
 
+def fresh_base(out, dev, owner, result):
+    src=out.parents[1]
+    for n in ('.antimony-arm64-chip-source-transition.json',
+              '.antimony-arm64-release-node-transition.json',
+              '.antimony-arm64-release-pinned-node-transition.json'):
+        absent(out/n)
+    seal=owner['toolchain'];gn=load(out/GN,dev)
+    overlay=src.parent/'.antimony-source-overlay-43.json'
+    o=load(overlay,dev);h=digest(overlay,dev)
+    if (owner.get('target')!='chrome-release' or owner.get('version')!='159.0.8154.112'
+        or owner.get('out')!=str(out) or owner.get('device')!=dev or owner.get('inode')!=out.stat().st_ino
+        or seal.get('overlay')!='4d3c2fd302469c3e7a99d70e4e6a927f91caf7c1'
+        or o.get('overlay')!=seal['overlay'] or seal['toolchain_receipts'].get(overlay.name)!=h
+        or not seal['toolchain_receipts'].get('metagen')
+        or gn.get('plan_sha256')!=result['plan_sha256']
+        or digest(src/'chrome/browser/ui/views/location_bar/provenance_chip_view.cc',dev)!='f31acb9dca401ea4756cbbe71d11d6d77930f64c84fa102d3e64b056aab71634'):
+        raise ValueError('Fresh source/plan/package boundary differs')
+    result['source_overlay_receipt_sha256']=h
+    return result
+
+
 def base(out, dev):
     result = {'plan_sha256': digest(out / OWNER, dev),
               'gn_receipt_sha256': digest(out / GN, dev)}
+    owner = load(out / OWNER, dev)
+    if owner.get('toolchain',{}).get('schema') == 'fresh-native-seal-v1':
+        return fresh_base(out, dev, owner, result)
     transition = out / '.antimony-arm64-release-node-transition.json'
     if os.path.lexists(transition):
         record = load(transition, dev)
