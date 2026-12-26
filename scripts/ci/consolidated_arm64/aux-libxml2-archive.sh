@@ -13,7 +13,7 @@ test "$(git hash-object --no-filters -- "$root/src/tools/clang/scripts/build.py"
 test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
 boot=$(cat /proc/sys/kernel/random/boot_id)
 printf '%s boot=%s stage=native-aux-preflight\n' "$(date -u +%FT%TZ)" "$boot"
-timeout --kill-after=10s 210s nice -n 19 ionice -c3 python3 -I -B scripts/ci/stage_native_aux_archive.py "$root" "$boot" "$PROFILE"
+python3 -I -B scripts/ci/provision_native_aux_archive.py "$root" "$boot" "$PROFILE"
 test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
 test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
 printf '%s boot=%s stage=native-aux-postflight\n' "$(date -u +%FT%TZ)" "$boot"

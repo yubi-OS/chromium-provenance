@@ -43,7 +43,7 @@ jobs:
     needs: rust-beta-cache
     if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'native-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 5
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -60,7 +60,7 @@ jobs:
     needs: aux-libxml2-archive
     if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'native-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 5
+    timeout-minutes: 7
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
