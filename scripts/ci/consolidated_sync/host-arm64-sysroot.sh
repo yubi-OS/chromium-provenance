@@ -12,7 +12,9 @@ test "$(git hash-object --no-filters -- "$root/src/DEPS")" = 28fd564cb21d0747a8b
 test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
 boot=$(cat /proc/sys/kernel/random/boot_id)
 printf '%s boot=%s stage=sysroot-preflight\n' "$(date -u +%FT%TZ)" "$boot"
-timeout --kill-after=10s 280s nice -n 19 ionice -c3 python3 -I -B - "$p" "$boot" <<'PY'
+limit=280
+if [[ -f "$root/.antimony-fresh-checkout.json" ]]; then limit=540; fi
+timeout --kill-after=10s "$limit" nice -n 19 ionice -c3 python3 -I -B - "$p" "$boot" <<'PY'
 import ctypes
 import hashlib
 import os
@@ -32,6 +34,9 @@ GENERATION = "1792192630237696"
 ARCHIVE_BYTES = 18015920
 FILE_BYTES = 189192640
 MEMBER_COUNT = 20323
+sys.path.insert(0,str(Path(os.environ['GITHUB_WORKSPACE'])/'scripts/ci'))
+import fresh_staged_tree as seal_tree
+ARCHIVE_ID={'sha256':DIGEST,'generation':GENERATION,'archive_bytes':ARCHIVE_BYTES}
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -124,8 +129,13 @@ def place_noreplace(source, destination):
 
 def main(parent, boot):
     target = parent / "debian_bullseye_arm64-sysroot"
+    fresh=(parent.parents[2]/".antimony-fresh-checkout.json").is_file()
     if os.path.lexists(target):
-        raise ValueError("Existing sysroot path preserved; review rather than overwrite")
+        if not fresh:raise ValueError("Existing sysroot path preserved; review rather than overwrite")
+        check_health(boot)
+        seal_tree.verify(target,ARCHIVE_ID,MEMBER_COUNT*2,FILE_BYTES*2)
+        check_health(boot)
+        print("stage=fresh-arm64-browser-sysroot-reused",flush=True);return
     if any(shutil.disk_usage(path).free < 512 * MIB for path in (parent, Path("/dev/shm"))):
         raise ValueError("Insufficient measured scratch capacity")
     url = ("https://storage.googleapis.com/download/storage/v1/b/chrome-linux-sysroot/o/"
@@ -165,6 +175,7 @@ def main(parent, boot):
             if not has_native_libc(staged):
                 raise ValueError("Expected native libc absent after paced copy")
             check_health(boot)
+            if fresh:seal_tree.seal(staged,root,target,ARCHIVE_ID,MEMBER_COUNT*2,FILE_BYTES*2)
             place_noreplace(staged, target)
             if not has_native_libc(target):
                 raise ValueError("Expected native libc absent after atomic placement")

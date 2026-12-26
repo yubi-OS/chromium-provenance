@@ -156,6 +156,14 @@ def verify_toolchain(src,boot):
     libc=next((p for p in libc_candidates if p.is_file()),None)
     if libc is None:raise ValueError('Browser ARM64 sysroot libc missing')
     digests['browser-sysroot/libc']=elf(libc,sysroot,dev)
+    stage_tree=sibling('fresh_staged_tree')
+    if os.path.lexists(src.parent/'.antimony-fresh-checkout.json'):
+        stage_tree.receipt(sysroot,{'sha256':'278c36fe3a785d7f89fbe3f46956899a3bd49fe665f68dc667d6f626a951fcd6','generation':'1792192630237696','archive_bytes':18015920},40646,378385280)
+        initial=src/'third_party/llvm-build/Release+Asserts/lib/clang/24'
+        stage_tree.receipt(initial,{'sha256':'4312432fd57f94766b62264161ec4afabeaca066fc812cf038efa88c154ef4da','generation':'1793384402930380','archive_bytes':58862184},200,24*1024**2)
+        digests['browser-sysroot/stage-receipt']=digest(sysroot/stage_tree.RECEIPT,dev)
+        digests['initial-clang/stage-receipt']=digest(initial/stage_tree.RECEIPT,dev)
+        digests['fresh-gclient/receipt']=digest(src.parent/'.antimony-fresh-gclient.json',dev)
     for name,want in FILES.items():
         raw=read(src/name,dev)
         if gitblob(raw)!=want:raise ValueError('Expected source pin differs '+name)

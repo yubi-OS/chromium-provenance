@@ -12,7 +12,9 @@ test "$(git hash-object --no-filters -- "$src/DEPS")" = 28fd564cb21d0747a8b448ce
 test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
 boot=$(cat /proc/sys/kernel/random/boot_id)
 printf '%s boot=%s stage=clang-resource-preflight\n' "$(date -u +%FT%TZ)" "$boot"
-timeout --kill-after=5s 180s nice -n 19 ionice -c3 python3 -I -B - "$src" "$boot" <<'PY'
+limit=180
+if [[ -f "$root/.antimony-fresh-checkout.json" ]]; then limit=480; fi
+timeout --kill-after=5s "$limit" nice -n 19 ionice -c3 python3 -I -B - "$src" "$boot" <<'PY'
 import ctypes
 import hashlib
 import os
@@ -38,6 +40,9 @@ TREE_BYTES = 346331561
 PREFIX = PurePosixPath("lib/clang/24")
 ARM = "aarch64-unknown-linux-gnu"
 X86 = "x86_64-unknown-linux-gnu"
+sys.path.insert(0,str(Path(os.environ["GITHUB_WORKSPACE"])/"scripts/ci"))
+import fresh_staged_tree as seal_tree
+ARCHIVE_ID={"sha256":DIGEST,"generation":GENERATION,"archive_bytes":COMPRESSED}
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -143,6 +148,13 @@ def replace_none(source, destination):
         raise OSError(e, os.strerror(e), str(destination))
 
 def main(src, boot):
+    fresh=(src.parent/".antimony-fresh-checkout.json").is_file()
+    target=src/"third_party/llvm-build/Release+Asserts/lib/clang/24"
+    if fresh and os.path.lexists(target):
+        health(boot)
+        seal_tree.verify(target,ARCHIVE_ID,200,24*MIB)
+        health(boot)
+        print("stage=fresh-initial-clang-resources-reused",flush=True);return
     if any(shutil.disk_usage(d).free < 256 * MIB for d in (src, Path("/dev/shm"))):
         raise ValueError("Insufficient scratch for resource archive")
     health(boot)
@@ -179,6 +191,7 @@ def main(src, boot):
             stage = Path(tmp) / "ready"
             copy_paced(unpacked, stage, count)
             health(boot)
+            if fresh:seal_tree.seal(stage,unpacked,target,ARCHIVE_ID,200,24*MIB)
             replace_none(stage, target)
         for rel in ("share/cfi_ignorelist.txt", f"lib/{ARM}/libclang_rt.builtins.a", f"lib/{X86}/libclang_rt.builtins.a"):
             if not (target / rel).is_file():

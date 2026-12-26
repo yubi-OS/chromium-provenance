@@ -1037,7 +1037,7 @@ jobs:
     needs: host-pinned-node
     if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 7
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -1053,7 +1053,7 @@ jobs:
     needs: host-arm64-sysroot
     if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'host-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 6
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
