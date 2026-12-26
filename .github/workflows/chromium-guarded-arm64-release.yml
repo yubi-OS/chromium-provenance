@@ -6,7 +6,7 @@ on:
         description: Exact native full-release phase
         required: true
         type: choice
-        options: [native-inputs, vendor, vendor-closure, rust-toolchain, auxiliary-tools, packaging-prereqs, configure, build, deb, rpm, verify]
+        options: [native-inputs, native-llvm, vendor, vendor-closure, rust-toolchain, auxiliary-tools, packaging-prereqs, configure, build, deb, rpm, verify]
 permissions:
   contents: read
 concurrency:
@@ -972,3 +972,35 @@ jobs:
           ACTUAL_RUNNER: ${{ runner.name }}
         shell: bash
         run: bash scripts/ci/consolidated_arm64/close-native-vendor.sh
+  native-linker-prerequisite:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-llvm'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Install the exact native linker prerequisite and cross-sysroot link probe
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+        shell: bash
+        run: bash scripts/ci/consolidated_arm64/native-linker-prerequisite.sh
+  native-llvm-fresh:
+    needs: native-linker-prerequisite
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-llvm'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Build and verify clean native LLVM with native builtins from initial configure
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+        shell: bash
+        run: bash scripts/ci/consolidated_arm64/native-llvm-fresh.sh

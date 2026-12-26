@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Verify the exact installed A2 host compiler's native-builtins recovery receipt."""
-import hashlib, json, os, re, stat, sys
+import hashlib, importlib.util, json, os, re, stat, sys
 from pathlib import Path
 
 PLAN = '1690ea08b4f8072e03ebe18ff85055ea7979c9189a879fcf8a94e621af6aaf5c'
@@ -19,6 +19,13 @@ def verify(dest, archive=ARCHIVE):
     if dest.resolve() != dest or not stat.S_ISDIR(dest.lstat().st_mode) or dest.lstat().st_uid != os.getuid():
         raise ValueError('Unexpected LLVM installation directory')
     dev=dest.stat().st_dev
+    fresh=dest/'.antimony-a2-fresh.json'
+    if os.path.lexists(fresh):
+        if os.path.lexists(dest/'.antimony-a2-native-builtins.json'):
+            raise ValueError('Mixed fresh and legacy LLVM proofs preserved')
+        spec=importlib.util.spec_from_file_location('fresh_native_llvm',Path(__file__).resolve().with_name('fresh_native_llvm.py'))
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        return module.verify(dest)
     owner=json.loads(regular(dest/'.antimony-a2-owner.json',dev,4096).read_bytes())
     if owner != {'plan': PLAN, 'dest': str(dest)}:
         raise ValueError('LLVM installation owner differs')
@@ -32,5 +39,8 @@ def verify(dest, archive=ARCHIVE):
     return r
 
 if __name__ == '__main__':
-    verify(Path(sys.argv[1]))
-    print('stage=native-llvm-repair-receipt-verified objects=288')
+    result=verify(Path(sys.argv[1]))
+    if result.get('schema')==1:
+        print('stage=native-llvm-fresh-receipt-verified plan='+result['plan'])
+    else:
+        print('stage=native-llvm-repair-receipt-verified objects=288')

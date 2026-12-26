@@ -1716,4 +1716,21 @@ jobs:
           PROFILE: ${{ matrix.profile }}
         shell: bash
         run: python3 -I -B scripts/ci/provision_native_source.py /srv/chromium-ci/chromium-build "$PROFILE"
-
+  source-host-llvm-sysroot:
+    needs: source-tpde-submodules
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-sources'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 135
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Materialize exact native LLVM host sysroot
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+        shell: bash
+        run: bash scripts/ci/consolidated_sync/native-host-sysroot.sh

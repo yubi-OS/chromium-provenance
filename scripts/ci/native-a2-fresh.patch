@@ -1,0 +1,20 @@
+--- a/build.py
++++ b/build.py
+@@ -640,6 +640,7 @@
+     cc, cxx, cmake_sysroot, mac_deployment_target
+   ) + [
+     '-DCMAKE_INSTALL_PREFIX=' + dirs.install_dir,
++    '-DCMAKE_POSITION_INDEPENDENT_CODE=ON',
+     '-DBUILD_SHARED_LIBS=OFF',
+     '-DLIBXML2_WITH_C14N=OFF',
+     '-DLIBXML2_WITH_CATALOG=OFF',
+@@ -2113,6 +2114,9 @@
+       else:
+         cmake_args.append('-DRUNTIMES_' + triple + '_' + arg)
+ 
++  # Clean native host A2 requires only native compiler-rt builtins.
++  # LLVM_TARGETS_TO_BUILD above still includes every Chromium backend.
++  all_triples = 'aarch64-unknown-linux-gnu;'
+   cmake_args.append('-DLLVM_BUILTIN_TARGETS=' + all_triples)
+   cmake_args.append('-DLLVM_RUNTIME_TARGETS=' + all_triples)
+ 
