@@ -28,7 +28,7 @@ def add(tar,name,mode,body=None):
     else:
         ti.size=len(body);tar.addfile(ti,io.BytesIO(body))
 
-def main(lock, artifact_manifest, batch, input_dir, out):
+def main(lock, artifact_manifest, batch, input_dir, out, current_run=None, current_head=None):
     manifest=read_checked(lock,LOCK); art=read_checked(artifact_manifest,RECEIPT)
     expected=art['batches'][batch]
     if expected['batch']!=batch or expected['manifest']!=LOCK or art['run_id']!=51409706837:raise ValueError('Unexpected artifact receipt')
@@ -83,6 +83,16 @@ def main(lock, artifact_manifest, batch, input_dir, out):
             total+=crate_bytes;files+=count
             packages.append({'crate':base,'package_sha256':sha,'files':count,'dirs':len(dirs)+1,'bytes':crate_bytes,'checksum_sha256':hashlib.sha256(checksum).hexdigest()})
     result={'batch':batch,'source_run':art['run_id'],'source_artifact_id':expected['artifact_id'],'source_artifact_sha256':expected['artifact_sha256'],'manifest_sha256':LOCK,'packages':packages,'files':files,'expanded_bytes':total,'sha256':digest(archive),'compressed_bytes':archive.stat().st_size}
+    if current_run is not None:
+        # A hosted mirror and normalizer now share a single trusted job.
+        # The pinned manifest's content count/bytes and every locked crate SHA
+        # above still apply; only transport provenance is current-run.
+        if not isinstance(current_run,int) or current_run<=0 or not re.fullmatch('[0-9a-f]{40}',current_head or ''):
+            raise ValueError('Bad current workflow provenance')
+        locked=read_checked(Path(__file__).resolve().with_name('native-vendor-artifacts.json'),'b8c2e53af37da2e0320fa709b00381dee62f9f91df201f9f8026c64b366f255f')['registry'][batch]
+        if (locked['batch'],locked['packages'],locked['files'],locked['bytes'],locked['compressed'],locked['tar_sha256'])!=(batch,len(packages),files,total,archive.stat().st_size,result['sha256']):
+            raise ValueError('Regenerated normalized payload differs from reviewed content lock')
+        result.update(source_run=current_run,source_head=current_head,source_artifact_id=None,source_artifact_sha256=None,transport='same-job-locked-mirror')
     (out/'receipt.json').write_text(json.dumps(result,sort_keys=True,separators=(',',':'))+'\n')
     print(f'stage=native-registry-vendor-verified batch={batch} packages={len(packages)} files={files} bytes={total} compressed={archive.stat().st_size} sha256={result["sha256"]}',flush=True)
 def normalize_download(lock, artifact_manifest, batch, raw, out):
@@ -109,4 +119,9 @@ def normalize_download(lock, artifact_manifest, batch, raw, out):
         main(lock, artifact_manifest, batch, d, out)
 
 if __name__=='__main__':
-    normalize_download(Path(sys.argv[1]),Path(sys.argv[2]),int(sys.argv[3]),Path(sys.argv[4]),Path(sys.argv[5]))
+    if len(sys.argv)==9 and sys.argv[1]=='direct':
+        main(Path(sys.argv[2]),Path(sys.argv[3]),int(sys.argv[4]),Path(sys.argv[5]),Path(sys.argv[6]),int(sys.argv[7]),sys.argv[8])
+    elif len(sys.argv)==6:
+        normalize_download(Path(sys.argv[1]),Path(sys.argv[2]),int(sys.argv[3]),Path(sys.argv[4]),Path(sys.argv[5]))
+    else:
+        raise ValueError('Invalid normalizer invocation')

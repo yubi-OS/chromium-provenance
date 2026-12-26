@@ -238,15 +238,34 @@ def finish_package(base,stage,crate,pkg,dev):
             err=ctypes.get_errno();raise OSError(err,os.strerror(err))
     realdir(base/crate,dev)
 
-def main(lockpath,mappath,raw,root,profile,boot):
+def main(lockpath,mappath,raw,root,profile,boot,transport=None):
     lock=read_exact(lockpath,LOCK_SHA);assets=read_exact(mappath,MAP_SHA)
     if profile!='git' and (not re.fullmatch(r'\d{1,2}',profile) or not 0<=int(profile)<26 or str(int(profile))!=profile):raise ValueError('Invalid profile')
     expected=assets['git'] if profile=='git' else assets['registry'][int(profile)]
     if profile!='git' and expected['batch']!=int(profile):raise ValueError('Wrong profile')
+    if transport is not None:
+        # The checked-in map pins normalized content; same-run ZIP wrappers
+        # have new IDs and digests, validated by the trusted Actions metadata.
+        if transport.is_symlink() or not transport.is_file() or transport.stat().st_size>4096:raise ValueError('Invalid transport receipt file')
+        t=json.loads(transport.read_text())
+        name='chromium-159-native-git-vendor' if profile=='git' else f'chromium-159-native-registry-vendor-{profile}'
+        if (t.get('name')!=name or t.get('run_id')!=int(os.environ['GITHUB_RUN_ID'])
+                or t.get('head_sha')!=os.environ['GITHUB_SHA']
+                or os.environ.get('GITHUB_REPOSITORY')!='yubi-OS/chromium-provenance'
+                or type(t.get('artifact_bytes')) is not int or not 0<t['artifact_bytes']<=expected['compressed']+2*1024**2
+                or not re.fullmatch(r'[a-f0-9]{64}',t.get('artifact_sha256',''))
+                or type(t.get('artifact_id')) is not int or t['artifact_id']<=0):
+            raise ValueError('Unexpected current-run artifact transport')
+        t_run,t_head=t['run_id'],t['head_sha']
+        expected=dict(expected,artifact_bytes=t['artifact_bytes'],artifact_sha256=t['artifact_sha256'])
     inter=root/'src/third_party/rust-toolchain-intermediate'
     health(boot)
     with tempfile.TemporaryDirectory(dir='/dev/shm') as t:
         receipt,plain=load_artifact(raw,expected,profile,Path(t))
+        if transport is not None and profile!='git':
+            if (receipt.get('source_run')!=t_run or receipt.get('source_head')!=t_head
+                    or receipt.get('transport')!='same-job-locked-mirror'):
+                raise ValueError('Regenerated registry receipt is not from this run')
         with tarfile.open(plain,'r:') as tar:
             packages,groups=inventory(tar,receipt,expected,lock,profile)
             base,marker,stage,dev=owner_dirs(inter,profile,expected,boot)
@@ -276,4 +295,5 @@ def main(lockpath,mappath,raw,root,profile,boot):
             print('stage=native-vendor-batch-complete '+json.dumps(complete,sort_keys=True),flush=True)
 
 if __name__=='__main__':
-    main(Path(sys.argv[1]),Path(sys.argv[2]),Path(sys.argv[3]),Path(sys.argv[4]),sys.argv[5],sys.argv[6])
+    if len(sys.argv) not in (7,8):raise ValueError('Unexpected arguments')
+    main(Path(sys.argv[1]),Path(sys.argv[2]),Path(sys.argv[3]),Path(sys.argv[4]),sys.argv[5],sys.argv[6],Path(sys.argv[7]) if len(sys.argv)==8 else None)
