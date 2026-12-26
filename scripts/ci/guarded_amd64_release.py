@@ -258,21 +258,21 @@ def main(phase,root,boot,repo):
             record={"plan_sha256":plan_sha,"gn_receipt_sha256":gn_sha,"version":VERSION}
             for name in boundary.SCRATCH:boundary.absent(out/name)
             chrome=out/"chrome"
-            if phase=="build":
-                for n in (*NAMES.values(),CHROME,FINAL,".antimony-amd64-deb-complete.json",".antimony-amd64-rpm-complete.json"):boundary.absent(out/n)
-                recovered=quarantine_zero_link_inputs(out,dev)
-                rust_recovered=quarantine_zero_rust_pair(out,dev)
+            if phase in ("repair-zero-link-inputs","repair-zero-rust-pair"):
+                for n in (*NAMES.values(),CHROME,FINAL,".antimony-amd64-deb-complete.json",".antimony-amd64-rpm-complete.json"):
+                    boundary.absent(out/n)
+                pkg.health(boot)
+                if phase=="repair-zero-link-inputs":
+                    changed=quarantine_zero_link_inputs(out,dev)
+                else:
+                    changed=quarantine_zero_rust_pair(out,dev)
+                pkg.health(boot)
+                print("stage=historical-amd64-repair-only changed="+str(changed)+" build_not_dispatched=true",flush=True)
+            elif phase=="build":
+                for n in (*NAMES.values(),CHROME,FINAL,".antimony-amd64-deb-complete.json",".antimony-amd64-rpm-complete.json"):
+                    boundary.absent(out/n)
                 pkg.health(boot)
                 call(affinity+["/usr/bin/ninja","-C",str(out),"-j2","-l8","chrome"],cwd=src)
-                if recovered:
-                    for relative in ZERO_LINK_INPUTS:
-                        if boundary.regular(out/relative,dev).st_size<=0:raise ValueError("Recovered input remains empty: "+relative)
-                    print("stage=amd64-zero-link-inputs-rebuilt count=9",flush=True)
-                if rust_recovered:
-                    for relative in ZERO_RUST_PAIR:
-                        if boundary.regular(out/relative,dev).st_size<=0:
-                            raise ValueError("Recovered Rust input remains empty: "+relative)
-                    print("stage=amd64-zero-rust-pair-rebuilt count=2",flush=True)
                 boundary.regular(chrome,dev)
                 proof=boundary.preserve(out/CHROME,dict(record,chrome_sha256=x64(chrome)),dev)
                 print("stage=amd64-chrome-build-verified receipt_sha256="+proof,flush=True)
@@ -313,5 +313,5 @@ def main(phase,root,boot,repo):
 
 if __name__=="__main__":
     phase,root,boot,repo=sys.argv[1:]
-    if phase not in {"configure","build","deb","rpm","verify"}:raise SystemExit("invalid phase")
+    if phase not in {"configure","build","deb","rpm","verify","repair-zero-link-inputs","repair-zero-rust-pair"}:raise SystemExit("invalid phase")
     main(phase,Path(root),boot,Path(repo))

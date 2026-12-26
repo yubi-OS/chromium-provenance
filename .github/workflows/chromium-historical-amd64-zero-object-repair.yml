@@ -1,0 +1,65 @@
+name: Chromium historical AMD64 exact interrupted-object repair
+on:
+  workflow_dispatch:
+    inputs:
+      repair:
+        description: Preserve only the exact historically approved zero-length objects; never build
+        type: choice
+        required: true
+        default: none
+        options: [none, zero-link-inputs, zero-rust-pair]
+permissions:
+  contents: read
+concurrency:
+  group: chromium-high-mem
+  cancel-in-progress: false
+jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Require explicit repair selection and exact main ref
+        env:
+          REPAIR: ${{ inputs.repair }}
+        run: |
+          test "$GITHUB_REPOSITORY" = yubi-OS/chromium-provenance
+          test "$GITHUB_REF" = refs/heads/main
+          case "$REPAIR" in zero-link-inputs|zero-rust-pair) ;; *) exit 2;; esac
+  repair:
+    needs: scope
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Execute only the selected historical repair, not Chrome build
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          REPAIR: ${{ inputs.repair }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$ACTUAL_RUNNER" = ubuntu
+          test "$(uname -m)" = aarch64
+          root=$(realpath -e -- /mnt/extended/chromium-build)
+          test "$root" = /srv/chromium-ci/chromium-build
+          src="$root/src"
+          test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$src")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          test "$(git -C "$src" rev-parse HEAD)" = 320e043c27115e490236803d38a3bac84239eff5
+          test "$(git hash-object --no-filters -- "$src/DEPS")" = 28fd564cb21d0747a8b448ce59fb72045f32912d
+          # This is limited to the historical interrupted build; a fresh build
+          # must never inherit this repair's exact-time or input assumptions.
+          test ! -e "$src/third_party/rust-toolchain-intermediate/llvm-host-install/.antimony-a2-fresh.json"
+          boot=$(cat /proc/sys/kernel/random/boot_id)
+          timeout --kill-after=30s 1500s nice -n 19 ionice -c3 python3 -I -B scripts/ci/guarded_amd64_release.py "repair-$REPAIR" "$root" "$boot" "$GITHUB_WORKSPACE"
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
