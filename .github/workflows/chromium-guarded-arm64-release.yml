@@ -6,7 +6,7 @@ on:
         description: Exact native full-release phase
         required: true
         type: choice
-        options: [configure, build, deb, rpm, verify]
+        options: [native-inputs, vendor-closure, rust-toolchain, auxiliary-tools, packaging-prereqs, configure, build, deb, rpm, verify]
 permissions:
   contents: read
 concurrency:
@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   release:
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'configure' || inputs.phase == 'build' || inputs.phase == 'deb' || inputs.phase == 'rpm' || inputs.phase == 'verify')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 360
     steps:
@@ -68,3 +68,312 @@ jobs:
           test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
           test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
           printf '%s boot=%s stage=guarded-arm64-release-postflight phase=%s\n' "$(date -u +%FT%TZ)" "$boot" "$PHASE"
+  rust-beta-cache:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Download exact beta archives and pace compressed bytes to the approved SD
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+        run: bash scripts/ci/consolidated_arm64/rust-beta-cache.sh
+  aux-libxml2-archive:
+    needs: rust-beta-cache
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one verified native archive without overwriting
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PROFILE: libxml2
+          GIT_OPTIONAL_LOCKS: '0'
+        run: bash scripts/ci/consolidated_arm64/aux-libxml2-archive.sh
+  aux-ncursesw-archive:
+    needs: aux-libxml2-archive
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one verified native archive without overwriting
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PROFILE: ncursesw
+          GIT_OPTIONAL_LOCKS: '0'
+        run: bash scripts/ci/consolidated_arm64/aux-libxml2-archive.sh
+  rust-patch:
+    needs: aux-ncursesw-archive
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 13
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Prepare and transfer the exact reviewed Rust commits using tmpfs
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_TERMINAL_PROMPT: '0'
+        run: bash scripts/ci/consolidated_arm64/rust-patch.sh
+  native-source-metadata:
+    needs: rust-patch
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Place exact upstream Rust and LLVM commit info and Rust bootstrap workaround
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+        run: bash scripts/ci/consolidated_arm64/native-source-metadata.sh
+  close-native-vendor:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'vendor-closure'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify current-boot placement receipts and generate offline Cargo source configuration
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+        shell: bash
+        run: bash scripts/ci/consolidated_arm64/close-native-vendor.sh
+  native-rust-configure:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'rust-toolchain'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify native source and current-boot vendor closure; run one Rust phase at two jobs
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: configure
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        shell: bash
+        run: bash scripts/ci/consolidated_arm64/native-rust-configure.sh
+  native-rust-build:
+    needs: native-rust-configure
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'rust-toolchain'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify existing exact Rust plan; resume build at native default parallelism
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: build
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        shell: bash
+        run: bash scripts/ci/consolidated_arm64/native-rust-build.sh
+  native-rust-install:
+    needs: native-rust-build
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'rust-toolchain'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify native source and current-boot vendor closure; run one Rust phase at two jobs
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: install
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        shell: bash
+        run: bash scripts/ci/consolidated_arm64/native-rust-configure.sh
+  native-abseil:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'auxiliary-tools'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify native Rust and exact guarded auxiliary dependencies
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: abseil
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        shell: bash
+        run: bash scripts/ci/consolidated_arm64/native-abseil.sh
+  native-crubit-build:
+    needs: native-abseil
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'auxiliary-tools'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify native Rust and exact guarded auxiliary dependencies
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: crubit-build
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        shell: bash
+        run: bash scripts/ci/consolidated_arm64/native-abseil.sh
+  native-crubit-install:
+    needs: native-crubit-build
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'auxiliary-tools'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify native Rust and exact guarded auxiliary dependencies
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: crubit-install
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        shell: bash
+        run: bash scripts/ci/consolidated_arm64/native-crubit-install.sh
+  native-bindgen-build:
+    needs: native-crubit-install
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'auxiliary-tools'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify native Rust and exact guarded auxiliary dependencies
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: bindgen-build
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        shell: bash
+        run: bash scripts/ci/consolidated_arm64/native-abseil.sh
+  native-bindgen-install:
+    needs: native-bindgen-build
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'auxiliary-tools'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify native Rust and exact guarded auxiliary dependencies
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: bindgen-install
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        shell: bash
+        run: bash scripts/ci/consolidated_arm64/native-bindgen-install.sh
+  native-clang-format:
+    needs: native-bindgen-install
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'auxiliary-tools'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Build and place only the native clang-format target
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+        shell: bash
+        run: bash scripts/ci/consolidated_arm64/native-clang-format.sh
+  native-metagen:
+    needs: native-clang-format
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'auxiliary-tools'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Hand off exact Python bindings and sealed native ARM64 libclang
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_arm64/native-metagen.sh
+  native-packagers:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'packaging-prereqs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Install exactly the reviewed Ubuntu packagers, without upgrades or removals
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+        shell: bash
+        run: bash scripts/ci/consolidated_arm64/native-packagers.sh

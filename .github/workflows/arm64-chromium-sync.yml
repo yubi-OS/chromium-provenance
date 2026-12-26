@@ -8,6 +8,12 @@ name: Chromium ARM64 sync and GN
 on:
   workflow_dispatch:
     inputs:
+      phase:
+        description: Select normal provisioning or the original sync/resume lane
+        type: choice
+        options: [sync, host-bootstrap, host-inputs, source-metadata]
+        default: sync
+        required: true
       git_probe_sd:
         description: 'Fetch the same small dependency into isolated scratch on the verified Ubuntu SD'
         type: boolean
@@ -69,7 +75,7 @@ env:
 
 jobs:
   bounded-git-probe:
-    if: github.ref == 'refs/heads/main' && (inputs.git_probe || inputs.git_probe_sd)
+    if: github.ref == 'refs/heads/main' && inputs.phase == 'sync' && (inputs.git_probe || inputs.git_probe_sd)
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 3
     steps:
@@ -122,7 +128,7 @@ jobs:
           printf '%s stage=git-fetch-complete pinned=%s boot=%s\n' "$(date -u +%FT%TZ)" "$actual" "$(cat /proc/sys/kernel/random/boot_id)"
 
   startup-diagnostics:
-    if: github.ref == 'refs/heads/main' && (inputs.diagnostics_only || inputs.eval_deps || inputs.parse_root_deps || inputs.probe_gitlinks || inputs.probe_index_snapshot) && !inputs.git_probe && !inputs.git_probe_sd
+    if: github.ref == 'refs/heads/main' && inputs.phase == 'sync' && (inputs.diagnostics_only || inputs.eval_deps || inputs.parse_root_deps || inputs.probe_gitlinks || inputs.probe_index_snapshot) && !inputs.git_probe && !inputs.git_probe_sd
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 3
     steps:
@@ -561,7 +567,7 @@ jobs:
           printf '%s boot=%s stage=index-probe-verified\n' "$(date -u +%FT%TZ)" "$boot"
 
   setup-probe:
-    if: github.ref == 'refs/heads/main' && inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.parse_root_deps && !inputs.probe_gitlinks && !inputs.probe_index_snapshot && !inputs.git_probe && !inputs.git_probe_sd
+    if: github.ref == 'refs/heads/main' && inputs.phase == 'sync' && inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.parse_root_deps && !inputs.probe_gitlinks && !inputs.probe_index_snapshot && !inputs.git_probe && !inputs.git_probe_sd
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 5
     steps:
@@ -578,7 +584,7 @@ jobs:
           printf 'Runner %s passed job initialization. No checkout or sync was run.\n' "$ACTUAL_RUNNER"
 
   sync-and-gn:
-    if: github.ref == 'refs/heads/main' && !inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.parse_root_deps && !inputs.probe_gitlinks && !inputs.probe_index_snapshot && !inputs.git_probe && !inputs.git_probe_sd
+    if: github.ref == 'refs/heads/main' && inputs.phase == 'sync' && !inputs.setup_only && !inputs.diagnostics_only && !inputs.eval_deps && !inputs.parse_root_deps && !inputs.probe_gitlinks && !inputs.probe_index_snapshot && !inputs.git_probe && !inputs.git_probe_sd
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 600
     defaults:
@@ -850,14 +856,9 @@ jobs:
           fi
           { file -L third_party/gperf/cipd/bin/gperf; third_party/gperf/cipd/bin/gperf --version | sed -n 1p; } | tee -a "$E"
 
-          # node: third_party/node/node.py hardcodes linux/node-linux-x64/bin/node
-          # on Linux, and DEPS ships the x86-64 build. Point it at the host node.
+          # Use the official pinned native Node before GN. Never point to distro Node.
+          python3 -I -B "$GITHUB_WORKSPACE/scripts/ci/stage_initial_pinned_node.py" "$BUILD_ROOT"
           N=third_party/node/linux/node-linux-x64/bin/node
-          test -e "$N" || { echo "::error::$N missing after sync"; exit 1; }
-          if ! is_aarch64 "$N"; then
-            [ -e "$N.x64" ] || mv -f "$N" "$N.x64"
-            ln -sfn /usr/bin/node "$N"
-          fi
           { file -L "$N"; "$N" --version; } | tee -a "$E"
 
           # tsc: tsgo.gni and typescript.py use linux-amd64/src/lib/tsc on every
@@ -922,3 +923,676 @@ jobs:
           path: evidence/
           retention-days: 7
           if-no-files-found: error
+  bootstrap-native-packages:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-bootstrap'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Install only the approved SD-backed native tool packages
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+        run: bash scripts/ci/consolidated_sync/bootstrap-native-packages.sh
+  bootstrap-gcc:
+    needs: bootstrap-native-packages
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-bootstrap'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Install only the approved SD-backed native tool packages
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          BOOTSTRAP_BATCH: gcc
+        run: bash scripts/ci/consolidated_sync/bootstrap-gcc.sh
+  bootstrap-cmake:
+    needs: bootstrap-gcc
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-bootstrap'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Install only the approved SD-backed native tool packages
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          BOOTSTRAP_BATCH: cmake
+        run: bash scripts/ci/consolidated_sync/bootstrap-gcc.sh
+  bootstrap-clang:
+    needs: bootstrap-cmake
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-bootstrap'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Install only the approved SD-backed native tool packages
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          BOOTSTRAP_BATCH: clang
+        run: bash scripts/ci/consolidated_sync/bootstrap-gcc.sh
+  bootstrap-llvm:
+    needs: bootstrap-clang
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-bootstrap'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Install only the approved SD-backed native tool packages
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          BOOTSTRAP_BATCH: llvm
+        run: bash scripts/ci/consolidated_sync/bootstrap-gcc.sh
+  host-pinned-node:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage exact pinned native Node without a prior GN or recovery receipt
+        shell: bash
+        run: timeout --kill-after=10s 780s nice -n 19 ionice -c3 python3 -I -B scripts/ci/stage_initial_pinned_node.py /srv/chromium-ci/chromium-build
+
+  host-arm64-sysroot:
+    needs: host-pinned-node
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage the exact public Bullseye ARM64 sysroot on the approved SD volume
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+        run: bash scripts/ci/consolidated_sync/host-arm64-sysroot.sh
+  host-clang-resources:
+    needs: host-arm64-sysroot
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage only pinned compiler-rt payloads and share data, not foreign host tools
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+        run: bash scripts/ci/consolidated_sync/host-clang-resources.sh
+  host-cpython-support-0:
+    needs: host-clang-resources
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one bounded exact CIPD package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: support-0
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-cpython-support-0.sh
+  host-cpython-support-1:
+    needs: host-cpython-support-0
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one bounded exact CIPD package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: support-1
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-cpython-support-0.sh
+  host-cpython-support-2:
+    needs: host-cpython-support-1
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one bounded exact CIPD package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: support-2
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-cpython-support-0.sh
+  host-cpython-python3:
+    needs: host-cpython-support-2
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one bounded exact CIPD package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: python3
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-cpython-support-0.sh
+  host-cpython-python3-11:
+    needs: host-cpython-python3
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one bounded exact CIPD package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: python3.11
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-cpython-support-0.sh
+  host-cpython-verify:
+    needs: host-cpython-python3-11
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one bounded exact CIPD package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: verify
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-cpython-support-0.sh
+  host-dawn-go-group-0:
+    needs: host-cpython-verify
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one bounded exact CIPD package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: group-0
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-dawn-go-group-0.sh
+  host-dawn-go-group-1:
+    needs: host-dawn-go-group-0
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one bounded exact CIPD package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: group-1
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-dawn-go-group-0.sh
+  host-dawn-go-group-2:
+    needs: host-dawn-go-group-1
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one bounded exact CIPD package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: group-2
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-dawn-go-group-0.sh
+  host-dawn-go-group-3:
+    needs: host-dawn-go-group-2
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one bounded exact CIPD package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: group-3
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-dawn-go-group-0.sh
+  host-dawn-go-group-4:
+    needs: host-dawn-go-group-3
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one bounded exact CIPD package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: group-4
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-dawn-go-group-0.sh
+  host-dawn-go-group-5:
+    needs: host-dawn-go-group-4
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one bounded exact CIPD package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: group-5
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-dawn-go-group-0.sh
+  host-dawn-go-verify:
+    needs: host-dawn-go-group-5
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one bounded exact CIPD package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: verify
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-dawn-go-group-0.sh
+  host-devtools-esbuild:
+    needs: host-dawn-go-verify
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one exact bounded DevTools package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: esbuild
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-devtools-esbuild.sh
+  host-devtools-node-0:
+    needs: host-devtools-esbuild
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one exact bounded DevTools package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: node-0
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-devtools-esbuild.sh
+  host-devtools-node-1:
+    needs: host-devtools-node-0
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one exact bounded DevTools package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: node-1
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-devtools-esbuild.sh
+  host-devtools-node-2:
+    needs: host-devtools-node-1
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one exact bounded DevTools package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: node-2
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-devtools-esbuild.sh
+  host-devtools-node-3:
+    needs: host-devtools-node-2
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one exact bounded DevTools package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: node-3
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-devtools-esbuild.sh
+  host-devtools-links:
+    needs: host-devtools-node-3
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one exact bounded DevTools package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: links
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-devtools-esbuild.sh
+  host-devtools-verify:
+    needs: host-devtools-links
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one exact bounded DevTools package group
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: verify
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-devtools-esbuild.sh
+  host-root-npm-node-0:
+    needs: host-devtools-verify
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one exact bounded Chromium root npm quarter
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: node-0
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-root-npm-node-0.sh
+  host-root-npm-node-1:
+    needs: host-root-npm-node-0
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one exact bounded Chromium root npm quarter
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: node-1
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-root-npm-node-0.sh
+  host-root-npm-node-2:
+    needs: host-root-npm-node-1
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one exact bounded Chromium root npm quarter
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: node-2
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-root-npm-node-0.sh
+  host-root-npm-node-3:
+    needs: host-root-npm-node-2
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one exact bounded Chromium root npm quarter
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: node-3
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-root-npm-node-0.sh
+  host-root-npm-verify:
+    needs: host-root-npm-node-3
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage one exact bounded Chromium root npm quarter
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: verify
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-root-npm-node-0.sh
+  host-variation-seed:
+    needs: host-root-npm-verify
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'host-inputs'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage exact variation seed CIPD package
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: bash scripts/ci/consolidated_sync/host-variation-seed.sh
+  source-dawn-metadata:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'source-metadata'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Generate only the pinned Dawn commit metadata
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+        run: bash scripts/ci/consolidated_sync/source-dawn-metadata.sh
+  source-full-overlay:
+    needs: source-dawn-metadata
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'source-metadata'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Prepare exact LASTCHANGE metadata and apply the reviewed overlay only
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+        run: bash scripts/ci/consolidated_sync/source-full-overlay.sh
