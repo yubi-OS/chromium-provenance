@@ -11,7 +11,7 @@ on:
       phase:
         description: Select normal provisioning or the original sync/resume lane
         type: choice
-        options: [sync, host-bootstrap, host-inputs, source-metadata]
+        options: [sync, host-bootstrap, native-sources, host-inputs, source-metadata]
         default: sync
         required: true
       git_probe_sd:
@@ -1596,3 +1596,124 @@ jobs:
           ACTUAL_RUNNER: ${{ runner.name }}
           GIT_OPTIONAL_LOCKS: '0'
         run: bash scripts/ci/consolidated_sync/source-full-overlay.sh
+  source-rust-native-source:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-sources'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Materialize exact bounded native checkout
+        env:
+          PROFILE: rust-native-source
+        shell: bash
+        run: python3 -I -B scripts/ci/provision_native_source.py /srv/chromium-ci/chromium-build "$PROFILE"
+
+  source-llvm-native-source:
+    needs: source-rust-native-source
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-sources'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Materialize exact bounded native checkout
+        env:
+          PROFILE: llvm-native-source
+        shell: bash
+        run: python3 -I -B scripts/ci/provision_native_source.py /srv/chromium-ci/chromium-build "$PROFILE"
+
+  source-crubit-native-source:
+    needs: source-llvm-native-source
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-sources'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Materialize exact bounded native checkout
+        env:
+          PROFILE: crubit-native-source
+        shell: bash
+        run: python3 -I -B scripts/ci/provision_native_source.py /srv/chromium-ci/chromium-build "$PROFILE"
+
+  source-bindgen-native-source:
+    needs: source-crubit-native-source
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-sources'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Materialize exact bounded native checkout
+        env:
+          PROFILE: bindgen-native-source
+        shell: bash
+        run: python3 -I -B scripts/ci/provision_native_source.py /srv/chromium-ci/chromium-build "$PROFILE"
+
+  source-crubit-abseil-source:
+    needs: source-bindgen-native-source
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-sources'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Materialize exact bounded native checkout
+        env:
+          PROFILE: crubit-abseil-source
+        shell: bash
+        run: python3 -I -B scripts/ci/provision_native_source.py /srv/chromium-ci/chromium-build "$PROFILE"
+
+  source-rust-submodules:
+    needs: source-crubit-abseil-source
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-sources'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 360
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        profile: [rust-src-doc-embedded-book, rust-src-doc-nomicon, rust-src-tpde, rust-src-tools-cargo, rust-src-doc-edition-guide, rust-src-tools-enzyme, rust-library-backtrace, rust-src-gcc, rust-src-doc-book, rust-src-doc-rust-by-example, rust-src-doc-reference, rust-src-llvm-project, rust-src-tools-rustc-perf]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Materialize exact bounded native checkout
+        env:
+          PROFILE: ${{ matrix.profile }}
+        shell: bash
+        run: python3 -I -B scripts/ci/provision_native_source.py /srv/chromium-ci/chromium-build "$PROFILE"
+
+  source-tpde-submodules:
+    needs: source-rust-submodules
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-sources'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 360
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        profile: [rust-tpde-args, rust-tpde-disarm, rust-tpde-doxygen-awesome-css, rust-tpde-fadec, rust-tpde-spdlog]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Materialize exact bounded native checkout
+        env:
+          PROFILE: ${{ matrix.profile }}
+        shell: bash
+        run: python3 -I -B scripts/ci/provision_native_source.py /srv/chromium-ci/chromium-build "$PROFILE"
+
