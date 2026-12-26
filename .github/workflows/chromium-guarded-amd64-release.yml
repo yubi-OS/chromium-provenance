@@ -214,7 +214,11 @@ jobs:
             deb|rpm) seconds=7200;;
             *) exit 2;;
           esac
-          timeout --kill-after=30s "$seconds"s nice -n 19 ionice -c3 python3 -I -B scripts/ci/guarded_amd64_release.py "$PHASE" "$root" "$boot" "$GITHUB_WORKSPACE"
+          if [[ -e "$src/third_party/rust-toolchain-intermediate/llvm-host-install/.antimony-a2-fresh.json" ]]; then
+            timeout --kill-after=30s "$seconds"s nice -n 19 ionice -c3 python3 -I -B scripts/ci/fresh_amd64_release.py "$PHASE" "$root" "$boot" "$GITHUB_WORKSPACE"
+          else
+            timeout --kill-after=30s "$seconds"s nice -n 19 ionice -c3 python3 -I -B scripts/ci/guarded_amd64_release.py "$PHASE" "$root" "$boot" "$GITHUB_WORKSPACE"
+          fi
           test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
           test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
           printf '%s boot=%s stage=guarded-amd64-release-postflight phase=%s\n' "$(date -u +%FT%TZ)" "$boot" "$PHASE"

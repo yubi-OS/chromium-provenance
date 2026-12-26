@@ -171,6 +171,10 @@ def main(out,boot):
             tmp.unlink()
     if result['packages'][d.name]['inner_chrome_sha256']!=result['packages'][r.name]['inner_chrome_sha256']:
         raise ValueError('DEB and RPM contain different browser binaries')
+    if plan.get('toolchain',{}).get('schema')=='fresh-native-seal-v1':
+        stripped=out/'chrome.stripped';regular(stripped,dev)
+        if check_elf(stripped)!=result['packages'][d.name]['inner_chrome_sha256']:
+            raise ValueError('Fresh package browser differs from guarded stripped output')
     health(boot)
     data=(json.dumps(result,sort_keys=True,separators=(',',':'))+'\n').encode()
     receipt=out/'.antimony-arm64-packages-verified.json'
