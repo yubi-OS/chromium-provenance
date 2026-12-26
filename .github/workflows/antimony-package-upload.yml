@@ -2,47 +2,57 @@ name: antimony-package-upload
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: 'Release tag, e.g. antimony-v153.0.8010.36-r2'
+      phase:
+        description: Build/verify both AppImages, create a draft only, or both
+        type: choice
+        options: [all, appimages, draft]
         required: true
+        default: all
+      tag:
+        description: 159 draft tag (never published automatically)
+        required: true
+        default: antimony-v159.0.8154.112-r1
       title:
-        description: 'Release title (defaults to the tag)'
+        description: Draft title (defaults to tag)
         required: false
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: chromium-high-mem
+  cancel-in-progress: false
 jobs:
-  upload:
-    runs-on: [self-hosted, Linux, ARM64]
+  package:
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 90
     steps:
-      - name: Collect packages + hashes
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify runner and exact output location
+        shell: bash
         run: |
           set -euo pipefail
-          rm -rf /tmp/antimony-release && mkdir -p /tmp/antimony-release
-          cd /tmp/antimony-release
-          cp /home/ubuntu/chromium-build/src/out/arm64-release/antimony-stable*arm64.deb .
-          cp /home/ubuntu/chromium-build/src/out/arm64-release/antimony-stable*aarch64.rpm .
-          cp /home/ubuntu/chromium-build/src/out/amd64-release/antimony-stable*amd64.deb .
-          cp /home/ubuntu/chromium-build/src/out/amd64-release/antimony-stable*x86_64.rpm .
-          sha256sum * | tee SHA256SUMS
-          {
-            echo "## SHA256"
-            echo
-            echo '```'
-            cat SHA256SUMS
-            echo '```'
-            echo
-            echo "Official builds: is_official_build=true, thin LTO + CFI, stripped binaries."
-            echo "Built on the yubi-OS HIGH-MEM runner from the chromium-provenance patch series at Chromium 153.0.8010.36."
-          } > /tmp/antimony-NOTES.md
-      - name: Create draft prerelease with assets
+          test "${RUNNER_NAME:-}" = ubuntu
+          test "$(uname -m)" = aarch64
+          root="$(realpath -e -- /mnt/extended/chromium-build)"
+          test "$root" = /srv/chromium-ci/chromium-build
+          test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$root")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          test "$(git -C "$root/src" rev-parse HEAD)" = 320e043c27115e490236803d38a3bac84239eff5
+      - name: Build or validate both AppImages
+        if: inputs.phase == 'all' || inputs.phase == 'appimages'
+        shell: bash
+        run: bash scripts/ci/guarded_antimony_159_appimages.sh
+      - name: Verify all six assets and create an unpublished draft
+        if: inputs.phase == 'all' || inputs.phase == 'draft'
         env:
           GH_TOKEN: ${{ secrets.WORKFLOW }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_TITLE: ${{ inputs.title }}
+        shell: bash
         run: |
           set -euo pipefail
-          files=()
-          for f in /tmp/antimony-release/*.deb /tmp/antimony-release/*.rpm; do
-            files+=("$f")
-          done
-          title="${{ inputs.title }}"
-          [ -z "$title" ] && title="${{ inputs.tag }}"
-          gh release create "${{ inputs.tag }}" "${files[@]}" \
-            --repo yubi-OS/chromium-provenance --draft --prerelease \
-            --title "$title" --notes-file /tmp/antimony-NOTES.md
+          python3 -I -B scripts/ci/guarded_antimony_draft.py "$GITHUB_REPOSITORY" "$RELEASE_TAG" 6e1f883f424d506de6433b425ab034bb762296d8 /srv/chromium-ci/chromium-build

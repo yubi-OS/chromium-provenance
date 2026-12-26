@@ -38,3 +38,7 @@ Important: a workflow named `recovery` sometimes performed normal provisioning (
 | 5 | Verify the four-entry path with syntax, unit tests and a controlled clean-host or isolated clean-tree replay | Four top-level dispatches, no manual successful dependency jobs; no repair or stale artifact required in the fault-free case; draft optional and existing release untouched |
 
 This initial inventory is a migration specification, **not** evidence that the fresh-host pipeline has already been consolidated or validated. Do not mark it complete until step 5 is demonstrated. Do not rerun the paid-for full build or change the existing draft merely to verify a refactor without a separate scoped test plan.
+
+## Implementation checkpoint (Dec26 UTC)
+
+Step 1 has been implemented in this branch: the ordinary upload workflow now supports `all`, `appimages` and `draft` phases; builds or validates receipt-bound AppImages, verifies all six packages and uploads a draft with GitHub's HTTPS release API. A verified existing AppImage is reused; conflicts and partial receipts fail closed. Seven offline fixtures and YAML/Bash/Python syntax checks passed. Main, runner and the current draft are unchanged. No live production release or browser-launch test was run for this refactor. Steps 2–5 remain open.
