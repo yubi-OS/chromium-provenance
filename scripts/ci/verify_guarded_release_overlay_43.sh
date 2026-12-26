@@ -5,7 +5,7 @@
 set -euo pipefail
 
 src=$1; pin=$2; ev=$3; phase=$4; shift 4
-case "$phase" in build|deb|rpm|verify) ;; *) exit 2;; esac
+case "$phase" in build|deb|rpm|verify|fresh) ;; *) exit 2;; esac
 test "$#" = 43
 chip=chrome/browser/ui/views/location_bar/provenance_chip_view.cc
 base_tree=499a4c36f2d7f6984b7dab568d1bfc47448907a9
@@ -91,6 +91,9 @@ state() {
 }
 
 test "$#" = 43
+if [ "$phase" = fresh ]; then
+  test "$expected" = 4d3c2fd302469c3e7a99d70e4e6a927f91caf7c1
+fi
 test "$(gi diff --no-ext-diff --name-only --no-renames "$base_tree" "$expected")" = "$chip"
 test "$(blob_of "$expected" "$chip")" = "100644 $new_blob"
 test "${#touched[@]}" = 132

@@ -66,4 +66,5 @@ for path in "${files[@]}"; do
 done
 test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
 test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+python3 -I -B "$GITHUB_WORKSPACE/scripts/ci/fresh_source_overlay_receipt.py" "$root" "$GITHUB_WORKSPACE" create "$boot"
 printf '%s boot=%s stage=guarded-source-prep-complete\n' "$(date -u +%FT%TZ)" "$boot"
