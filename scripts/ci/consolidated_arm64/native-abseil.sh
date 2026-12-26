@@ -29,6 +29,7 @@ case "$PHASE" in
   *) exit 2;;
 esac
 boot=$(cat /proc/sys/kernel/random/boot_id)
+bash scripts/ci/ensure_fresh_vendor_closure.sh "$root" "$boot"
 printf '%s boot=%s stage=native-cd-preflight phase=%s\n' "$(date -u +%FT%TZ)" "$boot" "$PHASE"
 if [[ -e "$inter/llvm-host-install/.antimony-a2-fresh.json" ]]; then
   timeout --kill-after=30s "$limit" nice -n 10 ionice -c3 python3 -I -B scripts/ci/fresh_native_rust_cd.py "$root" "$boot" "$PHASE"

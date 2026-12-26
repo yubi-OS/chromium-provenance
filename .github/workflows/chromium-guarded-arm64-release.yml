@@ -129,7 +129,7 @@ jobs:
     needs: [scope, vendor-close]
     if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.vendor-close.result == 'success') || (inputs.phase == 'rust-toolchain' && needs.vendor-close.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 360
+    timeout-minutes: 400
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -149,7 +149,7 @@ jobs:
     needs: native-rust-configure
     if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'rust-toolchain')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 360
+    timeout-minutes: 400
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -169,7 +169,7 @@ jobs:
     needs: native-rust-build
     if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'rust-toolchain')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 360
+    timeout-minutes: 400
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -189,7 +189,7 @@ jobs:
     needs: [scope, native-rust-install]
     if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.native-rust-install.result == 'success') || (inputs.phase == 'auxiliary-tools' && needs.native-rust-install.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 360
+    timeout-minutes: 400
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -209,7 +209,7 @@ jobs:
     needs: native-abseil
     if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'auxiliary-tools')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 360
+    timeout-minutes: 400
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -229,7 +229,7 @@ jobs:
     needs: native-crubit-build
     if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'auxiliary-tools')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 360
+    timeout-minutes: 400
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -249,7 +249,7 @@ jobs:
     needs: native-crubit-install
     if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'auxiliary-tools')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 360
+    timeout-minutes: 400
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -269,7 +269,7 @@ jobs:
     needs: native-bindgen-build
     if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'auxiliary-tools')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 360
+    timeout-minutes: 400
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -321,7 +321,7 @@ jobs:
     needs: native-clang-format
     if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'auxiliary-tools')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 15
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -995,7 +995,7 @@ jobs:
     needs: [scope, native-packagers]
     if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.native-packagers.result == 'success') || (inputs.phase == 'configure' && needs.native-packagers.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 35
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -1017,7 +1017,7 @@ jobs:
     needs: [scope, release-configure]
     if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.release-configure.result == 'success') || (inputs.phase == 'build' && needs.release-configure.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 360
+    timeout-minutes: 400
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -1039,7 +1039,7 @@ jobs:
     needs: [scope, release-build]
     if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.release-build.result == 'success') || (inputs.phase == 'deb' && needs.release-build.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 130
+    timeout-minutes: 165
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -1061,7 +1061,7 @@ jobs:
     needs: [scope, release-deb]
     if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.release-deb.result == 'success') || (inputs.phase == 'rpm' && needs.release-deb.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 130
+    timeout-minutes: 165
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -1083,7 +1083,7 @@ jobs:
     needs: [scope, release-rpm]
     if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.release-rpm.result == 'success') || (inputs.phase == 'verify' && needs.release-rpm.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 35
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

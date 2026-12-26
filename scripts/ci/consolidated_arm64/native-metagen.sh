@@ -17,6 +17,7 @@ test "$(git -C "$src" rev-parse HEAD)" = 320e043c27115e490236803d38a3bac84239eff
 test "$(git hash-object --no-filters -- "$src/DEPS")" = 28fd564cb21d0747a8b448ce59fb72045f32912d
 test "$(git -C "$src/v8" rev-parse HEAD)" = ac27cdef9f6b34eb0df0842974001cc4fcca4dbc
 boot=$(cat /proc/sys/kernel/random/boot_id)
+bash scripts/ci/ensure_fresh_vendor_closure.sh "$root" "$boot"
 test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
 printf '%s boot=%s stage=metagen-native-preflight\n' "$(date -u +%FT%TZ)" "$boot"
 work=$(mktemp -d /dev/shm/chromium-metagen-bindings.XXXXXXXX)

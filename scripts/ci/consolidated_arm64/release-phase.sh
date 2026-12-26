@@ -14,6 +14,7 @@ test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
 test "$(git -C "$src" rev-parse HEAD)" = 320e043c27115e490236803d38a3bac84239eff5
 test "$(git hash-object --no-filters -- "$src/DEPS")" = 28fd564cb21d0747a8b448ce59fb72045f32912d
 boot=$(cat /proc/sys/kernel/random/boot_id)
+bash scripts/ci/ensure_fresh_vendor_closure.sh "$root" "$boot"
 printf '%s boot=%s stage=guarded-arm64-release-preflight phase=%s\n' "$(date -u +%FT%TZ)" "$boot" "$PHASE"
 if [[ "${NORMAL_ALL:-false}" = true ]]; then
   test -f "$src/third_party/rust-toolchain-intermediate/llvm-host-install/.antimony-a2-fresh.json"

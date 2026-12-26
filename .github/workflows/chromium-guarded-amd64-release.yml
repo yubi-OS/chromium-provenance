@@ -93,7 +93,7 @@ jobs:
     needs: prepare-sysroot
     if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'prepare' || inputs.phase == 'all')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 25
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -126,6 +126,7 @@ jobs:
           test -d "$src/build/linux/debian_bullseye_amd64-sysroot/usr/lib"
           python3 -I -B scripts/ci/verify_native_llvm_receipt.py "$inter/llvm-host-install"
           boot=$(cat /proc/sys/kernel/random/boot_id)
+          bash scripts/ci/ensure_fresh_vendor_closure.sh "$root" "$boot"
           printf '%s boot=%s stage=amd64-clang-resources-preflight\n' "$(date -u +%FT%TZ)" "$boot"
           if [[ -e "$inter/llvm-host-install/.antimony-a2-fresh.json" ]]; then
             timeout --kill-after=15s 1200s nice -n 19 ionice -c3 python3 -I -B scripts/ci/fresh_amd64_clang_resources.py "$src" "$boot"
@@ -139,7 +140,7 @@ jobs:
     needs: prepare-clang-resources
     if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'prepare' || inputs.phase == 'all')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 55
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -174,6 +175,7 @@ jobs:
           test -d "$src/build/linux/debian_bullseye_amd64-sysroot/usr/lib"
           python3 -I -B scripts/ci/verify_native_llvm_receipt.py "$inter/llvm-host-install"
           boot=$(cat /proc/sys/kernel/random/boot_id)
+          bash scripts/ci/ensure_fresh_vendor_closure.sh "$root" "$boot"
           printf '%s boot=%s stage=amd64-rust-std-preflight\n' "$(date -u +%FT%TZ)" "$boot"
           if [[ -e "$inter/llvm-host-install/.antimony-a2-fresh.json" ]]; then
             timeout --kill-after=30s 3000s nice -n 19 ionice -c3 python3 -I -B scripts/ci/fresh_amd64_rust_std.py "$src" "$boot"
@@ -187,7 +189,7 @@ jobs:
     needs: [scope, prepare-rust-stdlib]
     if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.prepare-rust-stdlib.result == 'success') || (inputs.phase == 'configure' && needs.prepare-rust-stdlib.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 35
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -208,7 +210,7 @@ jobs:
     needs: [scope, release-configure]
     if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.release-configure.result == 'success') || (inputs.phase == 'build' && needs.release-configure.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 360
+    timeout-minutes: 400
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -229,7 +231,7 @@ jobs:
     needs: [scope, release-build]
     if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.release-build.result == 'success') || (inputs.phase == 'deb' && needs.release-build.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 130
+    timeout-minutes: 165
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -250,7 +252,7 @@ jobs:
     needs: [scope, release-deb]
     if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.release-deb.result == 'success') || (inputs.phase == 'rpm' && needs.release-deb.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 130
+    timeout-minutes: 165
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -271,7 +273,7 @@ jobs:
     needs: [scope, release-rpm]
     if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.release-rpm.result == 'success') || (inputs.phase == 'verify' && needs.release-rpm.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 35
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
