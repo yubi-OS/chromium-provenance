@@ -4,92 +4,19 @@ on:
 permissions:
   contents: read
 jobs:
-  upload:
+  appimages:
     if: github.ref == 'refs/heads/antimony-159-draft-upload-20261225'
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 30
+    timeout-minutes: 65
     concurrency:
       group: antimony-159-draft-upload
       cancel-in-progress: false
     steps:
-      - name: Verify exact previously validated packages and create draft prerelease
-        env:
-          GH_TOKEN: ${{ secrets.WORKFLOW }}
-        shell: bash
+      - name: Checkout isolated packaging branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and verify ARM64 and AMD64 AppImages
         run: |
-          set -euo pipefail
-          [ "${RUNNER_NAME:-}" = ubuntu ] && [ "$(uname -m)" = aarch64 ] || { echo "Unexpected runner"; exit 1; }
-          base="$(realpath -e -- /mnt/extended/chromium-build)"
-          [ "$base" = /srv/chromium-ci/chromium-build ]
-          repo=yubi-OS/chromium-provenance
-          tag=antimony-v159.0.8154.112-r1
-          target=6e1f883f424d506de6433b425ab034bb762296d8
-          : "${GH_TOKEN:?existing release token is required}"
-          work="$(mktemp -d "${RUNNER_TEMP:?}/antimony-159-draft.XXXXXXXX")"
-          trap 'rm -f -- "$work/SHA256SUMS" "$work/NOTES.md" "$work/release.json"; rmdir -- "$work" || true' EXIT
-          files=()
-          add_package() {
-            local arch="$1" name="$2" bytes="$3" hash="$4" file
-            file="$base/src/out/${arch}-release/$name"
-            [ -f "$file" ] && [ ! -L "$file" ] && [ "$(realpath -e "$file")" = "$file" ] || { echo "Unexpected package path"; exit 1; }
-            [ "$(stat -c %s "$file")" = "$bytes" ]
-            [ "$(sha256sum "$file" | awk '{print $1}')" = "$hash" ]
-            printf '%s  %s\n' "$hash" "$name" >> "$work/SHA256SUMS"
-            files+=("$file")
-            echo "verified $name bytes=$bytes sha256=$hash"
-          }
-          add_package arm64 antimony-stable_159.0.8154.112-1_arm64.deb 119280752 0330d48bef368f2fe9b09cd7cd2d9f0cc8ca7bd6aa8d2f4c7beab0c766206cdf
-          add_package arm64 antimony-stable-159.0.8154.112-1.aarch64.rpm 120513689 d75676d0d96139ef1eecf606cf5f02daff30eb758f6158a58ca6816331426400
-          add_package amd64 antimony-stable_159.0.8154.112-1_amd64.deb 134206196 f5f09d698dfc1d8b72f23d0c80051154395f08107910d486d1f1a4364bc5949e
-          add_package amd64 antimony-stable-159.0.8154.112-1.x86_64.rpm 135775985 b3c693babd5ea33299e2545b43b8122553d68528348da090dae8379820a4c79c
-          # Fail closed if there is an existing release or tag; never overwrite a published release.
-          releases="$(gh api --paginate "repos/$repo/releases" --jq '.[] | .tag_name')"
-          if grep -Fxq "$tag" <<< "$releases"; then echo "Release already exists"; exit 1; fi
-          tags="$(gh api --paginate "repos/$repo/tags" --jq '.[] | .name')"
-          if grep -Fxq "$tag" <<< "$tags"; then echo "Tag already exists"; exit 1; fi
-          cat > "$work/NOTES.md" <<'EOF_NOTES'
-          ### yubi-OS/Antimony
-          
-          A Chromium-based browser that says no thanks to AI-generated content.
-          
-          Antimony **159.0.8154.112** — Linux ARM64 and AMD64 packages (DEB and RPM).
-          
-          ## SHA256
-          
-          ```
-          0330d48bef368f2fe9b09cd7cd2d9f0cc8ca7bd6aa8d2f4c7beab0c766206cdf  antimony-stable_159.0.8154.112-1_arm64.deb
-          d75676d0d96139ef1eecf606cf5f02daff30eb758f6158a58ca6816331426400  antimony-stable-159.0.8154.112-1.aarch64.rpm
-          f5f09d698dfc1d8b72f23d0c80051154395f08107910d486d1f1a4364bc5949e  antimony-stable_159.0.8154.112-1_amd64.deb
-          b3c693babd5ea33299e2545b43b8122553d68528348da090dae8379820a4c79c  antimony-stable-159.0.8154.112-1.x86_64.rpm
-          ```
-          
-          Verify the packages with the attached `SHA256SUMS` before installation.
-          
-          Built from the yubi-OS/chromium-provenance patch series pinned at Chromium 159.0.8154.112 ([upstream commit](https://chromium.googlesource.com/chromium/src/+/320e043c27115e490236803d38a3bac84239eff5)), using the HIGH-MEM ARM64 runner. The DEB and RPM for each architecture contain byte-identical stripped browser executables; package metadata, architecture, and digests were verified in [ARM64 CI](https://github.com/yubi-OS/chromium-provenance/actions/runs/51669063069) and [AMD64 CI](https://github.com/yubi-OS/chromium-provenance/actions/runs/51868132278). This draft contains four verified packages; AppImages and installed application launch tests are not included.
-          
-          *an 0mniteck.com production*  
-          [@0mniteck](https://github.com/0mniteck) [@foil-copy-overrate](https://github.com/foil-copy-overrate) [@corning-croak-cable](https://github.com/corning-croak-cable)  
-          special thanks to Michael V., and David S.
-          
-          **Full Changelog**: [156.0.8078.47-r1 to 159 source](https://github.com/yubi-OS/chromium-provenance/compare/antimony-v156.0.8078.47-r1...6e1f883f424d506de6433b425ab034bb762296d8)
-          EOF_NOTES
-          expected_sum_hash="$(sha256sum "$work/SHA256SUMS" | awk '{print $1}')"
-          expected_sum_bytes="$(stat -c %s "$work/SHA256SUMS")"
-          gh release create "$tag" "${files[@]}" "$work/SHA256SUMS" --repo "$repo" --target "$target" --draft --prerelease --title "$tag" --notes-file "$work/NOTES.md"
-          gh api --paginate "repos/$repo/releases" --jq ".[] | select(.tag_name==\"$tag\")" > "$work/release.json"
-          python3 - "$work/release.json" "$tag" "$target" "$expected_sum_hash" "$expected_sum_bytes" <<'PY'
-          import json, sys
-          path, tag, target, sums_hash, sums_bytes = sys.argv[1:]
-          r=json.load(open(path))
-          assert r["tag_name"]==tag and r["draft"] is True and r["prerelease"] is True and r["target_commitish"]==target
-          expected={"antimony-stable_159.0.8154.112-1_arm64.deb":(119280752,"sha256:0330d48bef368f2fe9b09cd7cd2d9f0cc8ca7bd6aa8d2f4c7beab0c766206cdf"),"antimony-stable-159.0.8154.112-1.aarch64.rpm":(120513689,"sha256:d75676d0d96139ef1eecf606cf5f02daff30eb758f6158a58ca6816331426400"),"antimony-stable_159.0.8154.112-1_amd64.deb":(134206196,"sha256:f5f09d698dfc1d8b72f23d0c80051154395f08107910d486d1f1a4364bc5949e"),"antimony-stable-159.0.8154.112-1.x86_64.rpm":(135775985,"sha256:b3c693babd5ea33299e2545b43b8122553d68528348da090dae8379820a4c79c")}
-          expected["SHA256SUMS"]=(int(sums_bytes),"sha256:"+sums_hash)
-          assets=r["assets"]
-          assert len(assets)==len(expected) and {a["name"] for a in assets}==set(expected)
-          for a in assets:
-              assert a["state"]=="uploaded", a["name"]
-              size,digest=expected[a["name"]]
-              assert a["size"]==size and a.get("digest")==digest, a["name"]
-              print("verified release asset",a["name"],size,digest)
-          print("stage=draft-release-verified",r["html_url"],"draft=true prerelease=true")
-          PY
+          bash -n scripts/ci/guarded_antimony_159_appimages.sh
+          bash scripts/ci/guarded_antimony_159_appimages.sh
