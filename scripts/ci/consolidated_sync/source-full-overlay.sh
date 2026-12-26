@@ -45,8 +45,12 @@ done
 patches="$GITHUB_WORKSPACE/patches/patches-159"
 mapfile -t series < <(find "$patches" -maxdepth 1 -type f -name '0*.patch' -print | LC_ALL=C sort)
 test "${#series[@]}" = 43
-bash "$GITHUB_WORKSPACE/scripts/ci/apply_series.sh" "$src" "$pin" "$work/evidence" "${series[@]}"
-grep -Fxq "expected tree after 43 patches: 4d3c2fd302469c3e7a99d70e4e6a927f91caf7c1" "$work/evidence/patch-state.txt"
+if [[ -e "$root/.antimony-source-overlay-43.json" || -L "$root/.antimony-source-overlay-43.json" ]]; then
+  python3 -I -B "$GITHUB_WORKSPACE/scripts/ci/fresh_source_overlay_receipt.py" "$root" "$GITHUB_WORKSPACE" verify "$boot"
+else
+  bash "$GITHUB_WORKSPACE/scripts/ci/apply_series.sh" "$src" "$pin" "$work/evidence" "${series[@]}"
+  grep -Fxq "expected tree after 43 patches: 4d3c2fd302469c3e7a99d70e4e6a927f91caf7c1" "$work/evidence/patch-state.txt"
+fi
 test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
 test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
 for path in "${files[@]}"; do

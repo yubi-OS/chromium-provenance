@@ -88,6 +88,12 @@ timeout --kill-after=3s 60s nice -n 19 ionice -c3 python3 -I -B "$repo/scripts/c
 health
 cd "$src"
 gn="$src/buildtools/linux64/gn"
+reuse=$(python3 -I -B "$repo/scripts/ci/guarded_release_package_boundary.py" "fresh-resume-$phase" "$out")
+case "$reuse" in
+  reuse) health; printf 'stage=fresh-arm64-phase-reused phase=%s\n' "$phase"; exit 0;;
+  run) ;;
+  *) exit 2;;
+esac
 if test "$phase" = configure; then
   nice -n 19 ionice -c3 taskset -c "$cpus" "$gn" gen "$out"
   health

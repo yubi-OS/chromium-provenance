@@ -153,6 +153,56 @@ def require_record(out, kind, expected, dev):
         raise ValueError('Earlier package receipt or bytes differ')
 
 
+def fresh_resume_status(out, phase):
+    """Only completed, content-bound phases may be reused.
+
+    A missing receipt returns 'run'; invalid or conflicting evidence raises.
+    No package or build outputs are adopted without their original proof.
+    """
+    dev=out.stat().st_dev
+    for name in SCRATCH:absent(out/name)
+    owner=load(out/OWNER,dev)
+    if owner.get('toolchain',{}).get('schema')!='fresh-native-seal-v1':
+        raise ValueError('Fresh resume requires fresh release owner')
+    if phase=='configure' and not os.path.lexists(out/GN):
+        return 'run'
+    expected=base(out,dev)
+    gn=load(out/GN,dev)
+    for key,name in (('args_sha256','args.gn'),('build_ninja_sha256','build.ninja'),('toolchain_ninja_sha256','toolchain.ninja')):
+        if digest(out/name,dev)!=gn.get(key):raise ValueError('Fresh GN receipt differs: '+name)
+    if digest(out.parents[1]/'build/config/gclient_args.gni',dev)!=gn.get('gclient_args_sha256'):
+        raise ValueError('Fresh GN input differs')
+    args=gn.get('effective_args',{})
+    required={'target_cpu':'target_cpu = "arm64"','is_official_build':'is_official_build = true',
+              'use_siso':'use_siso = false','use_thin_lto':'use_thin_lto = true',
+              'linux_debian_pkg_xz_nthreads':'linux_debian_pkg_xz_nthreads = 1'}
+    if any(args.get(k)!=v for k,v in required.items()) or args.get('is_cfi') not in {'is_cfi = true','is_cfi = false'}:
+        raise ValueError('Fresh GN effective arguments differ')
+    if phase=='configure':return 'reuse'
+    if phase not in ('build','deb','rpm'):raise ValueError('Unknown fresh resume phase')
+    if phase=='build' and not os.path.lexists(out/CHROME):return 'run'
+    chrome=out/'chrome'
+    regular(chrome,dev)
+    with chrome.open('rb') as f:h=f.read(20)
+    if h[:6]!=b'\x7fELF\x02\x01' or int.from_bytes(h[18:20],'little')!=183:
+        raise ValueError('Completed Chrome is not ARM64')
+    if load(out/CHROME,dev)!=dict(expected,chrome_sha256=digest(chrome,dev)):
+        raise ValueError('Fresh completed Chrome receipt differs')
+    if phase=='build':return 'reuse'
+    kind=phase;proof=out/('.antimony-arm64-'+kind+'-complete.json')
+    if not os.path.lexists(proof):return 'run'
+    require_record(out,kind,expected,dev)
+    if kind=='rpm' or os.path.lexists(out/COMPLETE):
+        require_record(out,'deb',expected,dev)
+        require_record(out,'rpm',expected,dev)
+        complete=dict(expected,packages={PACKAGES[k]:pkg_record(out,k,dev) for k in PACKAGES})
+        if os.path.lexists(out/COMPLETE):
+            if load(out/COMPLETE,dev)!=complete:raise ValueError('Completed release receipt differs')
+        elif kind=='rpm':
+            preserve(out/COMPLETE,complete,dev)
+    return 'reuse'
+
+
 def boundary(out, phase):
     dev = out.stat().st_dev
     for name in SCRATCH:
@@ -212,5 +262,7 @@ if __name__ == '__main__':
         raise ValueError('Unexpected working directory')
     if phase == 'source':
         exact_sources(p)
+    elif phase.startswith('fresh-resume-'):
+        print(fresh_resume_status(p,phase.removeprefix('fresh-resume-')))
     else:
         boundary(p, phase)
