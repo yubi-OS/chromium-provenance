@@ -351,9 +351,55 @@ jobs:
           ACTUAL_RUNNER: ${{ runner.name }}
         shell: bash
         run: bash scripts/ci/consolidated_arm64/native-packagers.sh
-  vendor-registry:
+  vendor-check:
     needs: [scope, native-llvm-fresh]
     if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.native-llvm-fresh.result == 'success') || (inputs.phase == 'vendor' && needs.native-llvm-fresh.result == 'skipped'))
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 40
+    outputs:
+      reuse: ${{ steps.check.outputs.reuse }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Determine whether a fully verified vendor closure can be reused
+        id: check
+        shell: bash
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+        run: |
+          set -euo pipefail
+          test "$ACTUAL_RUNNER" = ubuntu
+          test "$(uname -m)" = aarch64
+          root=$(realpath -e -- /mnt/extended/chromium-build)
+          test "$root" = /srv/chromium-ci/chromium-build
+          test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$root")" = '/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          boot=$(cat /proc/sys/kernel/random/boot_id)
+          inter="$root/src/third_party/rust-toolchain-intermediate"
+          python3 -I -B scripts/ci/verify_native_llvm_receipt.py "$inter/llvm-host-install"
+          reuse=false
+          test ! -L "$inter/.native-vendor-control/fresh-origin.json"
+          if [[ -e "$inter/llvm-host-install/.antimony-a2-fresh.json" && -e "$inter/.native-vendor-control/fresh-origin.json" ]]; then
+            bash scripts/ci/ensure_fresh_vendor_closure.sh "$root" "$boot"
+            python3 -I -B - "$root" "$boot" <<'PY'
+          import importlib.util,os,sys
+          from pathlib import Path
+          root=Path(sys.argv[1]);boot=sys.argv[2];src=root/'src';inter=src/'third_party/rust-toolchain-intermediate'
+          path=Path(os.environ['GITHUB_WORKSPACE'])/'scripts/ci/fresh_native_rust_b.py'
+          spec=importlib.util.spec_from_file_location('verified_fresh_vendor',path)
+          module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+          module.closure(src,src/'third_party/rust-src',inter,src.stat().st_dev,boot)
+          PY
+            reuse=true
+          fi
+          test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+          printf 'reuse=%s\n' "$reuse" >> "$GITHUB_OUTPUT"
+  vendor-registry:
+    needs: vendor-check
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'vendor')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -362,11 +408,16 @@ jobs:
       matrix:
         batch: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]
     steps:
+      - name: Record reuse of the verified native vendor closure
+        if: needs.vendor-check.outputs.reuse == 'true'
+        run: echo 'stage=verified-vendor-closure-reused'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: needs.vendor-check.outputs.reuse != 'true'
         with:
           persist-credentials: false
           fetch-depth: 1
       - name: Verify and mirror exact crate archives, no extraction or execution
+        if: needs.vendor-check.outputs.reuse != 'true'
         env:
           BATCH: ${{ matrix.batch }}
         shell: bash
@@ -375,6 +426,7 @@ jobs:
           python3 -I -B scripts/ci/mirror_native_locked_crates.py scripts/ci/native-lock-manifest.json "$BATCH" "$RUNNER_TEMP/native-locked-crates"
           python3 -I -B scripts/ci/normalize_native_locked_crates.py direct scripts/ci/native-lock-manifest.json scripts/ci/native-crate-artifacts.json "$BATCH" "$RUNNER_TEMP/native-locked-crates" "$RUNNER_TEMP/native-registry-vendor" "$GITHUB_RUN_ID" "$GITHUB_SHA"
       - name: Preserve locked deterministic vendor payload
+        if: needs.vendor-check.outputs.reuse != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: chromium-159-native-registry-vendor-${{ matrix.batch }}
@@ -383,12 +435,16 @@ jobs:
           retention-days: 7
           compression-level: 0
   vendor-git:
-    needs: [scope, native-llvm-fresh]
-    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.native-llvm-fresh.result == 'success') || (inputs.phase == 'vendor' && needs.native-llvm-fresh.result == 'skipped'))
+    needs: vendor-check
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'vendor')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - name: Record reuse of the verified native vendor closure
+        if: needs.vendor-check.outputs.reuse == 'true'
+        run: echo 'stage=verified-vendor-closure-reused'
       - name: Normalize pinned Rust Git dependency with exact beta Cargo
+        if: needs.vendor-check.outputs.reuse != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -497,6 +553,7 @@ jobs:
           print('stage=native-git-vendor-verified '+json.dumps(receipt,sort_keys=True),flush=True)
           PY
       - name: Preserve only normalized public dependency as private artifact
+        if: needs.vendor-check.outputs.reuse != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: chromium-159-native-git-vendor
@@ -504,12 +561,16 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   vendor-stdlib:
-    needs: [scope, native-llvm-fresh]
-    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.native-llvm-fresh.result == 'success') || (inputs.phase == 'vendor' && needs.native-llvm-fresh.result == 'skipped'))
+    needs: vendor-check
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'vendor')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+      - name: Record reuse of the verified native vendor closure
+        if: needs.vendor-check.outputs.reuse == 'true'
+        run: echo 'stage=verified-vendor-closure-reused'
       - name: Generate locked, verified stdlib vendor archive off-host
+        if: needs.vendor-check.outputs.reuse != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -616,6 +677,7 @@ jobs:
           print("stage=rust-stdlib-vendor-verified "+json.dumps(receipt,sort_keys=True),flush=True)
           PY
       - name: Preserve checked public vendor payload as private workflow artifact
+        if: needs.vendor-check.outputs.reuse != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: chromium-159-rust-stdlib-vendor
@@ -624,7 +686,7 @@ jobs:
           retention-days: 7
           compression-level: 0
   vendor-place-stdlib:
-    needs: vendor-stdlib
+    needs: [vendor-stdlib, vendor-check]
     permissions:
       contents: read
       actions: read
@@ -632,7 +694,11 @@ jobs:
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 5
     steps:
+      - name: Record reuse of the verified native vendor closure
+        if: needs.vendor-check.outputs.reuse == 'true'
+        run: echo 'stage=verified-vendor-closure-reused'
       - id: preflight
+        if: needs.vendor-check.outputs.reuse != 'true'
         shell: bash
         env:
           ACTUAL_RUNNER: ${{ runner.name }}
@@ -662,12 +728,14 @@ jobs:
           printf 'ram=%s\nboot=%s\nrust=%s\n' "$ram" "$boot" "$rust" >> "$GITHUB_OUTPUT"
           printf '%s boot=%s stage=rust-vendor-stage-preflight\n' "$(date -u +%FT%TZ)" "$boot"
       - name: Download exact hosted public-crates payload into tmpfs
+        if: needs.vendor-check.outputs.reuse != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: chromium-159-rust-stdlib-vendor
           digest-mismatch: error
           path: ${{ steps.preflight.outputs.ram }}/artifact
       - name: Verify immutable archive, then place by paced no-overwrite copy
+        if: needs.vendor-check.outputs.reuse != 'true'
         shell: bash
         env:
           RAM: ${{ steps.preflight.outputs.ram }}
@@ -788,7 +856,7 @@ jobs:
           test "$(cat /proc/sys/kernel/random/boot_id)" = "$BOOT"
           printf '%s boot=%s stage=rust-vendor-stage-postflight\n' "$(date -u +%FT%TZ)" "$BOOT"
       - name: Clean only this run's generated tmpfs directory
-        if: always()
+        if: always() && needs.vendor-check.outputs.reuse != 'true'
         shell: bash
         env:
           RAM: ${{ steps.preflight.outputs.ram }}
@@ -798,7 +866,7 @@ jobs:
             rm -rf -- "$RAM"
           fi
   vendor-place:
-    needs: [vendor-registry, vendor-git, vendor-place-stdlib]
+    needs: [vendor-registry, vendor-git, vendor-place-stdlib, vendor-check]
     permissions:
       contents: read
       actions: read
@@ -811,11 +879,16 @@ jobs:
       matrix:
         profile: ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', git]
     steps:
+      - name: Record reuse of the verified native vendor closure
+        if: needs.vendor-check.outputs.reuse == 'true'
+        run: echo 'stage=verified-vendor-closure-reused'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: needs.vendor-check.outputs.reuse != 'true'
         with:
           persist-credentials: false
           fetch-depth: 1
       - name: Verify source, device and completed LLVM before selecting one exact artifact
+        if: needs.vendor-check.outputs.reuse != 'true'
         id: preflight
         env:
           ACTUAL_RUNNER: ${{ runner.name }}
@@ -868,6 +941,7 @@ jobs:
           printf 'boot=%s\n' "$boot" >> "$GITHUB_OUTPUT"
           printf '%s boot=%s stage=native-vendor-preflight profile=%s\n' "$(date -u +%FT%TZ)" "$boot" "$PROFILE"
       - name: Bind the exact current-run artifact metadata
+        if: needs.vendor-check.outputs.reuse != 'true'
         id: transport
         env:
           GH_TOKEN: ${{ github.token }}
@@ -883,6 +957,7 @@ jobs:
           with open(sys.argv[2],'a') as out: print('artifact_id='+str(r['artifact_id']),file=out)
           PY
       - name: Download only selected immutable artifact ZIP to tmpfs
+        if: needs.vendor-check.outputs.reuse != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ steps.transport.outputs.artifact_id }}
@@ -894,6 +969,7 @@ jobs:
           skip-decompress: true
           digest-mismatch: error
       - name: Verify each bounded group serially and finalize one exact profile
+        if: needs.vendor-check.outputs.reuse != 'true'
         shell: bash
         env:
           PROFILE: ${{ matrix.profile }}
@@ -929,7 +1005,7 @@ jobs:
           test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
           printf '%s boot=%s stage=native-vendor-postflight profile=%s\n' "$(date -u +%FT%TZ)" "$BOOT" "$PROFILE"
       - name: Remove only this job's unique temporary RAM download
-        if: always()
+        if: always() && needs.vendor-check.outputs.reuse != 'true'
         shell: bash
         env:
           RAW: ${{ steps.preflight.outputs.work }}
@@ -1101,7 +1177,7 @@ jobs:
           DEPOT_TOOLS_UPDATE: '0'
         run: bash scripts/ci/consolidated_arm64/release-phase.sh
   all-completed:
-    needs: [rust-beta-cache, aux-libxml2-archive, aux-ncursesw-archive, rust-patch, native-source-metadata, native-rust-configure, native-rust-build, native-rust-install, native-abseil, native-crubit-build, native-crubit-install, native-bindgen-build, native-bindgen-install, native-clang-resources, native-clang-format, native-metagen, native-packagers, vendor-registry, vendor-git, vendor-stdlib, vendor-place-stdlib, vendor-place, vendor-close, native-linker-prerequisite, native-llvm-fresh, scope, release-configure, release-build, release-deb, release-rpm, release-verify]
+    needs: [vendor-check, rust-beta-cache, aux-libxml2-archive, aux-ncursesw-archive, rust-patch, native-source-metadata, native-rust-configure, native-rust-build, native-rust-install, native-abseil, native-crubit-build, native-crubit-install, native-bindgen-build, native-bindgen-install, native-clang-resources, native-clang-format, native-metagen, native-packagers, vendor-registry, vendor-git, vendor-stdlib, vendor-place-stdlib, vendor-place, vendor-close, native-linker-prerequisite, native-llvm-fresh, scope, release-configure, release-build, release-deb, release-rpm, release-verify]
     if: always() && inputs.phase == 'all'
     runs-on: ubuntu-24.04
     timeout-minutes: 2

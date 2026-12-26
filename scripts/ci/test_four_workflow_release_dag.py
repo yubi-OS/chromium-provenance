@@ -85,4 +85,15 @@ class ReleaseGraph(unittest.TestCase):
         r=schedule(w,"all",bad="scope",ref="refs/heads/other")
         self.assertEqual(r["all-completed"],"failure")
         self.assertTrue(all(v=="skipped" for n,v in r.items() if n not in {"scope","all-completed"}),r)
+    def test_vendor_reuse_condition_is_explicit(self):
+        w=workflow("chromium-guarded-arm64-release.yml")
+        for name in ("vendor-registry","vendor-git","vendor-stdlib","vendor-place-stdlib","vendor-place"):
+            j=w["jobs"][name];deps=j["needs"];deps=[deps] if isinstance(deps,str) else deps
+            self.assertIn("vendor-check",deps)
+            self.assertIn("reuse == 'true'",j["steps"][0]["if"])
+            for step in j["steps"][1:]:
+                self.assertIn("needs.vendor-check.outputs.reuse != 'true'",step["if"])
+        r=schedule(w,"all",bad="vendor-check")
+        self.assertEqual(r["all-completed"],"failure")
+        self.assertEqual(r["vendor-registry"],"skipped")
 if __name__=="__main__":unittest.main()
