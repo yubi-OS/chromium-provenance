@@ -26,7 +26,11 @@ PY
 limit=600
 boot=$(cat /proc/sys/kernel/random/boot_id)
 printf '%s boot=%s stage=native-cd-preflight phase=%s\n' "$(date -u +%FT%TZ)" "$boot" "$PHASE"
-timeout --kill-after=30s "$limit" nice -n 10 ionice -c3 python3 -I -B scripts/ci/guarded_native_bindgen_install.py "$root" "$boot"
+if [[ -e "$inter/llvm-host-install/.antimony-a2-fresh.json" ]]; then
+  timeout --kill-after=30s "$limit" nice -n 10 ionice -c3 python3 -I -B scripts/ci/fresh_native_rust_cd.py "$root" "$boot" "$PHASE"
+else
+  timeout --kill-after=30s "$limit" nice -n 10 ionice -c3 python3 -I -B scripts/ci/guarded_native_bindgen_install.py "$root" "$boot"
+fi
 test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
 test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
 printf '%s boot=%s stage=native-cd-postflight phase=%s\n' "$(date -u +%FT%TZ)" "$boot" "$PHASE"
