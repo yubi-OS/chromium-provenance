@@ -328,8 +328,24 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         shell: bash
         run: bash scripts/ci/consolidated_arm64/native-bindgen-install.sh
-  native-clang-format:
+  native-clang-resources:
     needs: native-bindgen-install
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'auxiliary-tools'
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stage pinned ARM64 resources and preserve verified native CRT
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          GIT_OPTIONAL_LOCKS: '0'
+        shell: bash
+        run: bash scripts/ci/consolidated_arm64/native-clang-resources.sh
+  native-clang-format:
+    needs: native-clang-resources
     if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'auxiliary-tools'
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 40

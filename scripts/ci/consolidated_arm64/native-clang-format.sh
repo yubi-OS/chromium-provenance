@@ -19,7 +19,11 @@ test "$(git -C "$src/third_party/llvm" rev-parse HEAD)" = c3223914b50811fb3be915
 python3 -I -B scripts/ci/verify_native_llvm_receipt.py "$inter/llvm-host-install"
 boot=$(cat /proc/sys/kernel/random/boot_id)
 printf '%s boot=%s stage=native-clang-format-preflight\n' "$(date -u +%FT%TZ)" "$boot"
-timeout --kill-after=15s 2100s nice -n 19 ionice -c3 python3 -I -B scripts/ci/guarded_native_clang_format.py "$src" "$boot"
+if [[ -e "$inter/llvm-host-install/.antimony-a2-fresh.json" ]]; then
+  timeout --kill-after=15s 2100s nice -n 19 ionice -c3 python3 -I -B scripts/ci/fresh_native_clang_format.py "$src" "$boot"
+else
+  timeout --kill-after=15s 2100s nice -n 19 ionice -c3 python3 -I -B scripts/ci/guarded_native_clang_format.py "$src" "$boot"
+fi
 test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
 test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
 printf '%s boot=%s stage=native-clang-format-postflight\n' "$(date -u +%FT%TZ)" "$boot"
