@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Initial native Rust lane for the verified fresh LLVM/source chain."""
-import ctypes,hashlib,importlib.util,json,os,platform,re,stat,string,subprocess,sys,tempfile,tomllib
+import contextlib,ctypes,hashlib,importlib.util,json,os,platform,re,stat,string,subprocess,sys,tempfile,tomllib
 from pathlib import Path
 
 CHROMIUM='/srv/chromium-ci/chromium-build/src'
@@ -113,7 +113,16 @@ def closure(src,rust,inter,dev,boot):
     control=inter/'.native-vendor-control';vendor=inter/'native-vendor'
     c=realdir(control,dev);v=realdir(vendor,dev)
     if datafile(control/'owner.json',dev)!={'map_sha256':MAP,'lock_sha256':LOCK,'device':dev,'vendor_inode':v.st_ino,'control_inode':c.st_ino}:raise ValueError('Vendor root identity mismatch')
-    r=datafile(control/f'closure-{boot}.json',dev)
+    closure_path=control/f'closure-{boot}.json'
+    helper=sibling('fresh_native_vendor_closure')
+    if not os.path.lexists(closure_path):
+        # Only fresh trees with a verified original baseline may reclose.
+        if not os.path.lexists(control/helper.ORIGIN):raise ValueError('Fresh original closure absent')
+        with contextlib.redirect_stdout(sys.stderr):
+            helper.ensure(src.parent,Path(__file__).resolve().with_name('native-lock-manifest.json'),Path(__file__).resolve().with_name('native-vendor-artifacts.json'),boot)
+    r=datafile(closure_path,dev)
+    ptr,old=helper.origin(control,vendor,dev)
+    origin_boot=helper.compare_revalidation(r,ptr,old,boot)
     if r['boot']!=boot or r['map_sha256']!=MAP or r['lock_sha256']!=LOCK or r['vendor']!=str(vendor) or r['packages']!=1623 or r['library_packages']!=31 or len(r['completion_receipts'])!=27:raise ValueError('Native vendor closure missing or differs')
     vlink=rust/'vendor'
     if not vlink.is_symlink() or os.readlink(vlink)!=str(vendor) or vlink.resolve()!=vendor:raise ValueError('Native vendor link mismatch')
@@ -122,7 +131,7 @@ def closure(src,rust,inter,dev,boot):
     for profile,h in r['completion_receipts'].items():
         if not re.fullmatch('[a-f0-9]{64}',h):
             raise ValueError('Vendor closure profile differs')
-        if hashlib.sha256(small(control/('batch-'+profile)/f'complete-{boot}.json',dev)).hexdigest()!=h:
+        if hashlib.sha256(small(control/('batch-'+profile)/f'complete-{origin_boot}.json',dev)).hexdigest()!=h:
             raise ValueError('Vendor completion receipt differs')
     hashes=offline_configs(rust,dev,r['config_hashes'])
     return dict({k:r[k] for k in ('map_sha256','lock_sha256','packages','library_packages','package_checksum_index_sha256','library_checksum_index_sha256')},config_hashes=hashes)

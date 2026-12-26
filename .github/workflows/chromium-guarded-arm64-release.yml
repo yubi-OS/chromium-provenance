@@ -114,7 +114,7 @@ jobs:
     needs: scope
     if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'vendor-closure'
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 8
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -946,7 +946,7 @@ jobs:
     needs: vendor-place
     if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'vendor')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 8
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

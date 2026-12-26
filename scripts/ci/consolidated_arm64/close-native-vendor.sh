@@ -19,7 +19,11 @@ python3 -I -B scripts/ci/verify_native_llvm_receipt.py "$inter/llvm-host-install
 test -x "$inter/llvm-host-install/bin/llvm-config"
 "$inter/llvm-host-install/bin/llvm-config" --version | grep -E '^24\.'
 boot=$(cat /proc/sys/kernel/random/boot_id)
-timeout --kill-after=10s 360s nice -n 19 ionice -c3 python3 -I -B scripts/ci/finalize_native_vendor.py "$root" scripts/ci/native-lock-manifest.json scripts/ci/native-vendor-artifacts.json "$boot"
+if [[ -e "$inter/llvm-host-install/.antimony-a2-fresh.json" ]]; then
+  timeout --kill-after=10s 1800s nice -n 19 ionice -c3 python3 -I -B scripts/ci/fresh_native_vendor_closure.py "$root" scripts/ci/native-lock-manifest.json scripts/ci/native-vendor-artifacts.json "$boot"
+else
+  timeout --kill-after=10s 360s nice -n 19 ionice -c3 python3 -I -B scripts/ci/finalize_native_vendor.py "$root" scripts/ci/native-lock-manifest.json scripts/ci/native-vendor-artifacts.json "$boot"
+fi
 test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
 test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
 printf '%s boot=%s stage=native-vendor-closure-postflight\n' "$(date -u +%FT%TZ)" "$boot"
