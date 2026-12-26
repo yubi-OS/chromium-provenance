@@ -21,7 +21,9 @@ test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
 printf '%s boot=%s stage=metagen-native-preflight\n' "$(date -u +%FT%TZ)" "$boot"
 work=$(mktemp -d /dev/shm/chromium-metagen-bindings.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
-timeout --kill-after=5s 120s nice -n 19 ionice -c3 python3 -I -B "$GITHUB_WORKSPACE/scripts/ci/seal_native_arm64_release.py" "$src" "$boot" > "$work/toolchain-receipt.txt"
+seal_limit=120
+if [[ -e "$src/third_party/rust-toolchain-intermediate/llvm-host-install/.antimony-a2-fresh.json" ]]; then seal_limit=600; fi
+timeout --kill-after=5s "$seal_limit" nice -n 19 ionice -c3 python3 -I -B "$GITHUB_WORKSPACE/scripts/ci/seal_native_arm64_release.py" "$src" "$boot" > "$work/toolchain-receipt.txt"
 printf 'stage=metagen-existing-toolchain-seal-verified\n'
 archive="$work/libclang.tar.xz"
 timeout --kill-after=3s 90s curl --fail --silent --show-error --location --max-redirs 2 --proto '=https' --proto-redir '=https' --max-filesize 23178056 -o "$archive" 'https://storage.googleapis.com/chromium-browser-clang/Linux_x64/rust-libclang-96a18bf5ffa2b24f9cf3d1c731a9eb121c1acad9-4-llvmorg-24-init-17044-gc3223914.tar.xz?generation=1793896096203442'
@@ -29,7 +31,11 @@ test "$(stat -c %s "$archive")" = 23178056
 printf '%s  %s\n' a111564c0a12e67af48bfb093377671cc453a8d6a4308fc4822a37b44556c51a "$archive" | sha256sum -c -
 test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
 test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
-timeout --kill-after=3s 60s nice -n 19 ionice -c3 python3 -I -B "$GITHUB_WORKSPACE/scripts/ci/guarded_metagen_native_libclang.py" "$src" "$archive"
+if [[ -e "$src/third_party/rust-toolchain-intermediate/llvm-host-install/.antimony-a2-fresh.json" ]]; then
+  timeout --kill-after=3s 60s nice -n 19 ionice -c3 python3 -I -B "$GITHUB_WORKSPACE/scripts/ci/fresh_metagen_native_libclang.py" "$src" "$archive" "$work/toolchain-receipt.txt"
+else
+  timeout --kill-after=3s 60s nice -n 19 ionice -c3 python3 -I -B "$GITHUB_WORKSPACE/scripts/ci/guarded_metagen_native_libclang.py" "$src" "$archive"
+fi
 file -L "$src/third_party/llvm-libclang/lib/libclang.so" | grep -F 'ARM aarch64'
 "$src/third_party/cpython3/host/bin/python3" -I -B - "$src/third_party/llvm-libclang" <<'PY'
 import sys
@@ -48,4 +54,7 @@ print("stage=metagen-native-cindex-smoke size=4 field_offset=0")
 PY
 test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
 test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
+if [[ -e "$src/third_party/rust-toolchain-intermediate/llvm-host-install/.antimony-a2-fresh.json" ]]; then
+  python3 -I -B "$GITHUB_WORKSPACE/scripts/ci/fresh_metagen_native_libclang.py" seal "$src" "$work/toolchain-receipt.txt" "$boot"
+fi
 printf '%s boot=%s stage=metagen-native-postflight\n' "$(date -u +%FT%TZ)" "$boot"

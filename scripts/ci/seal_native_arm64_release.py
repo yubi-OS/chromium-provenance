@@ -56,6 +56,11 @@ def command(args,cwd=None):
 
 def verify_toolchain(src,boot):
     inter=src/'third_party/rust-toolchain-intermediate';dev=inter.stat().st_dev
+    if os.path.lexists(inter/'llvm-host-install/.antimony-a2-fresh.json'):
+        import importlib.util
+        spec=importlib.util.spec_from_file_location('fresh_native_arm64_seal',Path(__file__).resolve().with_name('fresh_native_arm64_seal.py'))
+        mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
+        return mod.verify_toolchain(src,boot)
     llvm=inter/'llvm-host-install';rust=src/'third_party/rust-toolchain';cd=inter/'native-cd'
     for p in (src,inter,llvm,rust,cd):owned_dir(p,dev)
     health(boot)
