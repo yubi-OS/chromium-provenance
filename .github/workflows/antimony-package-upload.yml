@@ -44,11 +44,6 @@ jobs:
           add_package amd64 antimony-stable-159.0.8154.112-1.x86_64.rpm 135775985 b3c693babd5ea33299e2545b43b8122553d68528348da090dae8379820a4c79c
           add_package arm64 Antimony-159.0.8154.112-aarch64.AppImage 168540680 66915ad95d03d5864e592b7a5e89e5b828df4c4b596ed519f266065dce4cd9bb
           add_package amd64 Antimony-159.0.8154.112-x86_64.AppImage 178735608 7d9c3091146b04bf60c30b2bb66167a854ac2080279601034126254c27f20a82
-          # Fail closed if there is an existing release or tag; never overwrite a published release.
-          releases="$(gh api --paginate "repos/$repo/releases" --jq '.[] | .tag_name')"
-          if grep -Fxq "$tag" <<< "$releases"; then echo "Release already exists"; exit 1; fi
-          tags="$(gh api --paginate "repos/$repo/tags" --jq '.[] | .name')"
-          if grep -Fxq "$tag" <<< "$tags"; then echo "Tag already exists"; exit 1; fi
           cat > "$work/NOTES.md" <<'EOF_NOTES'
           ### yubi-OS/Antimony
           
@@ -79,25 +74,71 @@ jobs:
           
           **Full Changelog**: [156.0.8078.47-r1 to 159 source](https://github.com/yubi-OS/chromium-provenance/compare/antimony-v156.0.8078.47-r1...6e1f883f424d506de6433b425ab034bb762296d8)
           EOF_NOTES
-          expected_sum_hash="$(sha256sum "$work/SHA256SUMS" | awk '{print $1}')"
-          expected_sum_bytes="$(stat -c %s "$work/SHA256SUMS")"
-          gh release create "$tag" "${files[@]}" "$work/SHA256SUMS" --repo "$repo" --target "$target" --draft --prerelease --title "$tag" --notes-file "$work/NOTES.md"
-          gh api --paginate "repos/$repo/releases" --jq ".[] | select(.tag_name==\"$tag\")" > "$work/release.json"
-          python3 - "$work/release.json" "$tag" "$target" "$expected_sum_hash" "$expected_sum_bytes" <<'PY'
-          import json, sys
-          path, tag, target, sums_hash, sums_bytes = sys.argv[1:]
-          r=json.load(open(path))
-          assert r["tag_name"]==tag and r["draft"] is True and r["prerelease"] is True and r["target_commitish"]==target
-          expected={"antimony-stable_159.0.8154.112-1_arm64.deb":(119280752,"sha256:0330d48bef368f2fe9b09cd7cd2d9f0cc8ca7bd6aa8d2f4c7beab0c766206cdf"),"antimony-stable-159.0.8154.112-1.aarch64.rpm":(120513689,"sha256:d75676d0d96139ef1eecf606cf5f02daff30eb758f6158a58ca6816331426400"),"antimony-stable_159.0.8154.112-1_amd64.deb":(134206196,"sha256:f5f09d698dfc1d8b72f23d0c80051154395f08107910d486d1f1a4364bc5949e"),"antimony-stable-159.0.8154.112-1.x86_64.rpm":(135775985,"sha256:b3c693babd5ea33299e2545b43b8122553d68528348da090dae8379820a4c79c")}
-          expected["Antimony-159.0.8154.112-aarch64.AppImage"]=(168540680,"sha256:66915ad95d03d5864e592b7a5e89e5b828df4c4b596ed519f266065dce4cd9bb")
-          expected["Antimony-159.0.8154.112-x86_64.AppImage"]=(178735608,"sha256:7d9c3091146b04bf60c30b2bb66167a854ac2080279601034126254c27f20a82")
-          expected["SHA256SUMS"]=(int(sums_bytes),"sha256:"+sums_hash)
-          assets=r["assets"]
+          python3 - "$repo" "$tag" "$target" "$work" "${files[@]}" <<'PY'
+          import hashlib, json, os, pathlib, sys, urllib.error, urllib.parse, urllib.request
+          repo, tag, target, work, *paths = sys.argv[1:]
+          assert (repo,tag,target)==("yubi-OS/chromium-provenance","antimony-v159.0.8154.112-r1","6e1f883f424d506de6433b425ab034bb762296d8")
+          work=pathlib.Path(work)
+          base="https://api.github.com/repos/"+repo
+          headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2026-03-10","User-Agent":"antimony-draft-release"}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def request(url,method="GET",data=None,extra=None):
+              u=urllib.parse.urlsplit(url)
+              assert u.scheme=="https" and u.netloc in {"api.github.com","uploads.github.com"} and u.path.startswith("/repos/"+repo+"/")
+              req=urllib.request.Request(url,data=data,headers={**headers,**(extra or {})},method=method)
+              try:
+                  with opener.open(req,timeout=180) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as err:
+                  raise SystemExit(f"GitHub {method} {u.path}: HTTP {err.code}") from None
+          def pages(path):
+              for page in range(1,101):
+                  batch=request(base+path+f"?per_page=100&page={page}")
+                  assert isinstance(batch,list)
+                  yield from batch
+                  if len(batch)<100:
+                      return
+              raise SystemExit("Pagination bound reached; refusing to create a draft")
+          def check_identity(r):
+              assert r["tag_name"]==tag and r["draft"] is True and r["prerelease"] is True and r["target_commitish"]==target
+          # The previous run failed before either release query. Never overwrite any existing draft, release or tag.
+          assert all(r["tag_name"]!=tag for r in pages("/releases")), "Release already exists"
+          assert all(r["name"]!=tag for r in pages("/tags")), "Tag already exists"
+          print("stage=no-existing-release-or-tag",flush=True)
+          manifest=work/"SHA256SUMS"
+          expected={name:(None,"sha256:"+digest) for digest,name in (line.split("  ",1) for line in manifest.read_text().splitlines())}
+          files=[pathlib.Path(p) for p in paths]+[manifest]
+          assert len(files)==7 and set(p.name for p in files)==set(expected)|{"SHA256SUMS"}
+          # Bash already checked every package against pinned size and SHA256. Do not reread 850 MB.
+          for f in files:
+              digest=("sha256:"+hashlib.sha256(f.read_bytes()).hexdigest()) if f==manifest else expected[f.name][1]
+              expected[f.name]=(f.stat().st_size,digest)
+          body=json.dumps({"tag_name":tag,"target_commitish":target,"draft":True,"prerelease":True,"name":tag,"body":(work/"NOTES.md").read_text()}).encode()
+          r=request(base+"/releases","POST",body,{"Content-Type":"application/json"})
+          check_identity(r)
+          rid=r["id"]
+          assert isinstance(rid,int) and rid>0
+          endpoint="https://uploads.github.com/repos/"+repo+f"/releases/{rid}/assets"
+          assert r["upload_url"].split("{",1)[0]==endpoint
+          print("stage=draft-created",rid,r["html_url"],flush=True)
+          for f in files:
+              # Recheck draft and exact target before each upload. No deletion, publication or other mutation.
+              check_identity(request(base+f"/releases/{rid}"))
+              size,digest=expected[f.name]
+              with f.open("rb") as stream:
+                  a=request(endpoint+"?"+urllib.parse.urlencode({"name":f.name}),"POST",stream,{"Content-Type":"application/octet-stream","Content-Length":str(size)})
+              assert a["name"]==f.name and a["state"]=="uploaded" and a["size"]==size and a.get("digest")==digest,f.name
+              print("uploaded and verified",f.name,size,digest,flush=True)
+          r=request(base+f"/releases/{rid}")
+          check_identity(r)
+          assets=list(pages(f"/releases/{rid}/assets"))
           assert len(assets)==len(expected) and {a["name"] for a in assets}==set(expected)
           for a in assets:
-              assert a["state"]=="uploaded", a["name"]
               size,digest=expected[a["name"]]
-              assert a["size"]==size and a.get("digest")==digest, a["name"]
+              assert a["state"]=="uploaded" and a["size"]==size and a.get("digest")==digest,a["name"]
               print("verified release asset",a["name"],size,digest)
-          print("stage=draft-release-verified",r["html_url"],"draft=true prerelease=true")
+          print("stage=draft-release-verified",r["html_url"],"draft=true prerelease=true",flush=True)
           PY
