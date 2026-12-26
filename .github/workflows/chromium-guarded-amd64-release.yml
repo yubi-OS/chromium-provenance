@@ -64,9 +64,17 @@ jobs:
           boot=$(cat /proc/sys/kernel/random/boot_id)
           printf '%s boot=%s stage=amd64-sysroot-preflight\n' "$(date -u +%FT%TZ)" "$boot"
           test -f "$root/src/out/arm64-release/.antimony-arm64-packages-verified.json"
-          test ! -e "$root/src/out/amd64-release" && test ! -L "$root/src/out/amd64-release"
           test "$(df -BG --output=avail "$root" | tail -1 | tr -dc '0-9')" -ge 150
-          timeout --kill-after=10s 600s nice -n 19 ionice -c3 python3 -I -B scripts/ci/guarded_amd64_sysroot.py stage "$p" "$boot"
+          if [[ -e "$root/src/third_party/rust-toolchain-intermediate/llvm-host-install/.antimony-a2-fresh.json" ]]; then
+            if [[ -e "$root/src/out/amd64-release" || -L "$root/src/out/amd64-release" ]]; then
+              test -f "$p/debian_bullseye_amd64-sysroot/.antimony-amd64-sysroot.json"
+            fi
+            python3 -I -B scripts/ci/antimony_release_receipts.py "$root" deb arm64
+            timeout --kill-after=10s 600s nice -n 19 ionice -c3 python3 -I -B scripts/ci/fresh_amd64_sysroot.py stage "$p" "$boot"
+          else
+            test ! -e "$root/src/out/amd64-release" && test ! -L "$root/src/out/amd64-release"
+            timeout --kill-after=10s 600s nice -n 19 ionice -c3 python3 -I -B scripts/ci/guarded_amd64_sysroot.py stage "$p" "$boot"
+          fi
           test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
           test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
           printf '%s boot=%s stage=amd64-sysroot-postflight\n' "$(date -u +%FT%TZ)" "$boot"
@@ -74,7 +82,7 @@ jobs:
     needs: prepare-sysroot
     if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'prepare'
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -108,7 +116,11 @@ jobs:
           python3 -I -B scripts/ci/verify_native_llvm_receipt.py "$inter/llvm-host-install"
           boot=$(cat /proc/sys/kernel/random/boot_id)
           printf '%s boot=%s stage=amd64-clang-resources-preflight\n' "$(date -u +%FT%TZ)" "$boot"
-          timeout --kill-after=15s 360s nice -n 19 ionice -c3 python3 -I -B scripts/ci/guarded_amd64_clang_resources.py "$src" "$boot"
+          if [[ -e "$inter/llvm-host-install/.antimony-a2-fresh.json" ]]; then
+            timeout --kill-after=15s 1200s nice -n 19 ionice -c3 python3 -I -B scripts/ci/fresh_amd64_clang_resources.py "$src" "$boot"
+          else
+            timeout --kill-after=15s 360s nice -n 19 ionice -c3 python3 -I -B scripts/ci/guarded_amd64_clang_resources.py "$src" "$boot"
+          fi
           test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
           test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
           printf '%s boot=%s stage=amd64-clang-resources-postflight\n' "$(date -u +%FT%TZ)" "$boot"
