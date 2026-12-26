@@ -6,15 +6,24 @@ on:
         description: Exact AMD64 cross-release phase
         required: true
         type: choice
-        options: [prepare, configure, build, deb, rpm, verify]
+        default: all
+        options: [all, prepare, configure, build, deb, rpm, verify]
 permissions:
   contents: read
 concurrency:
   group: chromium-high-mem
   cancel-in-progress: false
 jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Require the authorized repository and main ref
+        run: test "$GITHUB_REPOSITORY" = yubi-OS/chromium-provenance && test "$GITHUB_REF" = refs/heads/main
   prepare-sysroot-inventory:
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'prepare'
+    needs: scope
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'prepare' || inputs.phase == 'all')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -32,7 +41,7 @@ jobs:
         run: timeout --kill-after=5s 180s python3 -I -B scripts/ci/guarded_amd64_sysroot.py inspect
   prepare-sysroot:
     needs: prepare-sysroot-inventory
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'prepare'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'prepare' || inputs.phase == 'all')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 12
     steps:
@@ -43,6 +52,7 @@ jobs:
         shell: bash
         env:
           ACTUAL_RUNNER: ${{ runner.name }}
+          NORMAL_ALL: ${{ inputs.phase == 'all' }}
           GIT_OPTIONAL_LOCKS: '0'
           GENERATION: ${{ needs.prepare-sysroot-inventory.outputs.generation }}
           ARCHIVE_BYTES: ${{ needs.prepare-sysroot-inventory.outputs.archive_bytes }}
@@ -64,6 +74,7 @@ jobs:
           boot=$(cat /proc/sys/kernel/random/boot_id)
           printf '%s boot=%s stage=amd64-sysroot-preflight\n' "$(date -u +%FT%TZ)" "$boot"
           test -f "$root/src/out/arm64-release/.antimony-arm64-packages-verified.json"
+          if [[ "$NORMAL_ALL" = true ]]; then test -f "$root/src/third_party/rust-toolchain-intermediate/llvm-host-install/.antimony-a2-fresh.json"; fi
           test "$(df -BG --output=avail "$root" | tail -1 | tr -dc '0-9')" -ge 150
           if [[ -e "$root/src/third_party/rust-toolchain-intermediate/llvm-host-install/.antimony-a2-fresh.json" ]]; then
             if [[ -e "$root/src/out/amd64-release" || -L "$root/src/out/amd64-release" ]]; then
@@ -80,7 +91,7 @@ jobs:
           printf '%s boot=%s stage=amd64-sysroot-postflight\n' "$(date -u +%FT%TZ)" "$boot"
   prepare-clang-resources:
     needs: prepare-sysroot
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'prepare'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'prepare' || inputs.phase == 'all')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 25
     steps:
@@ -126,7 +137,7 @@ jobs:
           printf '%s boot=%s stage=amd64-clang-resources-postflight\n' "$(date -u +%FT%TZ)" "$boot"
   prepare-rust-stdlib:
     needs: prepare-clang-resources
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'prepare'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'prepare' || inputs.phase == 'all')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 55
     steps:
@@ -172,8 +183,30 @@ jobs:
           test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
           test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
           printf '%s boot=%s stage=amd64-rust-std-postflight\n' "$(date -u +%FT%TZ)" "$boot"
-  release:
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase != 'prepare'
+  release-configure:
+    needs: [scope, prepare-rust-stdlib]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.prepare-rust-stdlib.result == 'success') || (inputs.phase == 'configure' && needs.prepare-rust-stdlib.result == 'skipped'))
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Guard and execute the configure phase
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: 'configure'
+          NORMAL_ALL: ${{ inputs.phase == 'all' }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+          DEPOT_TOOLS_UPDATE: '0'
+        run: bash scripts/ci/consolidated_amd64/release-phase.sh
+  release-build:
+    needs: [scope, release-configure]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.release-configure.result == 'success') || (inputs.phase == 'build' && needs.release-configure.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 360
     steps:
@@ -181,44 +214,95 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
-      - name: Guard exact host, source, toolchain and full release phase
+      - name: Guard and execute the build phase
         env:
           ACTUAL_RUNNER: ${{ runner.name }}
-          PHASE: ${{ inputs.phase }}
+          PHASE: 'build'
+          NORMAL_ALL: ${{ inputs.phase == 'all' }}
           GIT_OPTIONAL_LOCKS: '0'
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_NOSYSTEM: '1'
           PYTHONDONTWRITEBYTECODE: '1'
           DEPOT_TOOLS_UPDATE: '0'
-        shell: bash
+        run: bash scripts/ci/consolidated_amd64/release-phase.sh
+  release-deb:
+    needs: [scope, release-build]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.release-build.result == 'success') || (inputs.phase == 'deb' && needs.release-build.result == 'skipped'))
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 130
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Guard and execute the deb phase
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: 'deb'
+          NORMAL_ALL: ${{ inputs.phase == 'all' }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+          DEPOT_TOOLS_UPDATE: '0'
+        run: bash scripts/ci/consolidated_amd64/release-phase.sh
+  release-rpm:
+    needs: [scope, release-deb]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.release-deb.result == 'success') || (inputs.phase == 'rpm' && needs.release-deb.result == 'skipped'))
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 130
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Guard and execute the rpm phase
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: 'rpm'
+          NORMAL_ALL: ${{ inputs.phase == 'all' }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+          DEPOT_TOOLS_UPDATE: '0'
+        run: bash scripts/ci/consolidated_amd64/release-phase.sh
+  release-verify:
+    needs: [scope, release-rpm]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.release-rpm.result == 'success') || (inputs.phase == 'verify' && needs.release-rpm.result == 'skipped'))
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Guard and execute the verify phase
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: 'verify'
+          NORMAL_ALL: ${{ inputs.phase == 'all' }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+          DEPOT_TOOLS_UPDATE: '0'
+        run: bash scripts/ci/consolidated_amd64/release-phase.sh
+  all-completed:
+    needs: [scope, prepare-sysroot-inventory, prepare-sysroot, prepare-clang-resources, prepare-rust-stdlib, release-configure, release-build, release-deb, release-rpm, release-verify]
+    if: always() && inputs.phase == 'all'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: All AMD64 stages must succeed, no silent skips
+        env:
+          RESULTS: ${{ toJSON(needs) }}
         run: |
-          set -euo pipefail
-          umask 022
-          test "$ACTUAL_RUNNER" = ubuntu
-          test "$(uname -m)" = aarch64
-          root=$(realpath -e -- /mnt/extended/chromium-build)
-          test "$root" = /srv/chromium-ci/chromium-build
-          src="$root/src"
-          medium='/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
-          test "$(realpath -e -- "$src")" = "$src"
-          test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$src")" = "$medium"
-          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
-          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
-          test "$(git -C "$src" rev-parse HEAD)" = 320e043c27115e490236803d38a3bac84239eff5
-          test "$(git hash-object --no-filters -- "$src/DEPS")" = 28fd564cb21d0747a8b448ce59fb72045f32912d
-          boot=$(cat /proc/sys/kernel/random/boot_id)
-          printf '%s boot=%s stage=guarded-amd64-release-preflight phase=%s\n' "$(date -u +%FT%TZ)" "$boot" "$PHASE"
-          case "$PHASE" in
-            configure|verify) seconds=1800;;
-            build) seconds=20700;;
-            deb|rpm) seconds=7200;;
-            *) exit 2;;
-          esac
-          if [[ -e "$src/third_party/rust-toolchain-intermediate/llvm-host-install/.antimony-a2-fresh.json" ]]; then
-            timeout --kill-after=30s "$seconds"s nice -n 19 ionice -c3 python3 -I -B scripts/ci/fresh_amd64_release.py "$PHASE" "$root" "$boot" "$GITHUB_WORKSPACE"
-          else
-            timeout --kill-after=30s "$seconds"s nice -n 19 ionice -c3 python3 -I -B scripts/ci/guarded_amd64_release.py "$PHASE" "$root" "$boot" "$GITHUB_WORKSPACE"
-          fi
-          test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
-          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
-          printf '%s boot=%s stage=guarded-amd64-release-postflight phase=%s\n' "$(date -u +%FT%TZ)" "$boot" "$PHASE"
+          python3 - <<'PY'
+          import json,os
+          results=json.loads(os.environ['RESULTS'])
+          if not results or any(v['result']!='success' for v in results.values()):
+              raise SystemExit("AMD64 normal workflow incomplete")
+          print("All AMD64 stages completed")
+          PY

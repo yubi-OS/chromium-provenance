@@ -6,89 +6,24 @@ on:
         description: Exact native full-release phase
         required: true
         type: choice
-        options: [native-inputs, native-llvm, vendor, vendor-closure, rust-toolchain, auxiliary-tools, packaging-prereqs, configure, build, deb, rpm, verify]
+        default: all
+        options: [all, native-inputs, native-llvm, vendor, vendor-closure, rust-toolchain, auxiliary-tools, packaging-prereqs, configure, build, deb, rpm, verify]
 permissions:
   contents: read
 concurrency:
   group: chromium-high-mem
   cancel-in-progress: false
 jobs:
-  release:
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'configure' || inputs.phase == 'build' || inputs.phase == 'deb' || inputs.phase == 'rpm' || inputs.phase == 'verify')
-    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
-    timeout-minutes: 360
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          fetch-depth: 1
-      - name: Guard exact host, source, toolchain and full release phase
-        env:
-          ACTUAL_RUNNER: ${{ runner.name }}
-          PHASE: ${{ inputs.phase }}
-          GIT_OPTIONAL_LOCKS: '0'
-          GIT_CONFIG_GLOBAL: /dev/null
-          GIT_CONFIG_NOSYSTEM: '1'
-          PYTHONDONTWRITEBYTECODE: '1'
-          DEPOT_TOOLS_UPDATE: '0'
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 022
-          test "$ACTUAL_RUNNER" = ubuntu
-          test "$(uname -m)" = aarch64
-          root=$(realpath -e -- /mnt/extended/chromium-build)
-          test "$root" = /srv/chromium-ci/chromium-build
-          src="$root/src"
-          medium='/dev/mmcblk0p1 ext4 57efa9d9-e082-4fa7-a7ae-0808b48012bd'
-          test "$(realpath -e -- "$src")" = "$src"
-          test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$src")" = "$medium"
-          test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
-          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
-          test "$(git -C "$src" rev-parse HEAD)" = 320e043c27115e490236803d38a3bac84239eff5
-          test "$(git hash-object --no-filters -- "$src/DEPS")" = 28fd564cb21d0747a8b448ce59fb72045f32912d
-          boot=$(cat /proc/sys/kernel/random/boot_id)
-          printf '%s boot=%s stage=guarded-arm64-release-preflight phase=%s\n' "$(date -u +%FT%TZ)" "$boot" "$PHASE"
-          release_script=scripts/ci/guarded_arm64_release.sh
-          fresh=false
-          if [[ -e "$src/third_party/rust-toolchain-intermediate/llvm-host-install/.antimony-a2-fresh.json" ]]; then
-            release_script=scripts/ci/fresh_guarded_arm64_release.sh
-            fresh=true
-          fi
-          case "$PHASE" in
-            configure) timeout --kill-after=30s 1800s bash "$release_script" configure "$root" "$boot" "$GITHUB_WORKSPACE";;
-            build) timeout --kill-after=30s 20700s bash "$release_script" build "$root" "$boot" "$GITHUB_WORKSPACE";;
-            deb|rpm) timeout --kill-after=30s 7200s bash "$release_script" "$PHASE" "$root" "$boot" "$GITHUB_WORKSPACE";;
-            verify)
-              out="$src/out/arm64-release"
-              test "$(realpath -e -- "$out")" = "$out"
-              test "$(findmnt -n -o SOURCE,FSTYPE,UUID -T "$out")" = "$medium"
-              proofwork=$(mktemp -d /dev/shm/chromium-chip-verify.XXXXXXXX)
-              trap 'rm -rf -- "$proofwork"' EXIT
-              mapfile -t patches < <(find "$GITHUB_WORKSPACE/patches/patches-159" -maxdepth 1 -type f -name '0*.patch' -print | LC_ALL=C sort)
-              if [[ "$fresh" = true ]]; then
-                bash scripts/ci/verify_guarded_release_overlay_43.sh "$src" 320e043c27115e490236803d38a3bac84239eff5 "$proofwork" fresh "${patches[@]}"
-                python3 -I -B scripts/ci/seal_native_arm64_release.py "$src" "$boot" > "$proofwork/current-seal.json"
-                python3 -I -B - "$out" "$proofwork/current-seal.json" <<'PY'
-          import json,sys
-          from pathlib import Path
-          out,seal=map(Path,sys.argv[1:])
-          owner=json.loads((out/'.antimony-arm64-release-owner.json').read_bytes())
-          if json.loads(seal.read_bytes())!=owner.get('toolchain'):
-              raise ValueError('Fresh package owner toolchain differs')
-          PY
-              else
-                bash scripts/ci/verify_guarded_release_overlay_43.sh "$src" 320e043c27115e490236803d38a3bac84239eff5 "$proofwork" verify "${patches[@]}"
-                python3 -I -B scripts/ci/guarded_chip_transition.py verify "$src" "$out" "$proofwork/chip-transition-trees.txt"
-              fi
-              timeout --kill-after=30s 1800s nice -n 19 ionice -c3 python3 -I -B scripts/ci/verify_guarded_arm64_packages.py "$out" "$boot";;
-            *) exit 2;;
-          esac
-          test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
-          test "$(cat /sys/fs/ext4/mmcblk0p1/errors_count)" = 0
-          printf '%s boot=%s stage=guarded-arm64-release-postflight phase=%s\n' "$(date -u +%FT%TZ)" "$boot" "$PHASE"
+      - name: Require the authorized repository and main ref
+        run: test "$GITHUB_REPOSITORY" = yubi-OS/chromium-provenance && test "$GITHUB_REF" = refs/heads/main
   rust-beta-cache:
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-inputs'
+    needs: scope
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'native-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 7
     steps:
@@ -106,7 +41,7 @@ jobs:
         run: bash scripts/ci/consolidated_arm64/rust-beta-cache.sh
   aux-libxml2-archive:
     needs: rust-beta-cache
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'native-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 5
     steps:
@@ -123,7 +58,7 @@ jobs:
         run: bash scripts/ci/consolidated_arm64/aux-libxml2-archive.sh
   aux-ncursesw-archive:
     needs: aux-libxml2-archive
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'native-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 5
     steps:
@@ -140,7 +75,7 @@ jobs:
         run: bash scripts/ci/consolidated_arm64/aux-libxml2-archive.sh
   rust-patch:
     needs: aux-ncursesw-archive
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'native-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 13
     steps:
@@ -159,7 +94,7 @@ jobs:
         run: bash scripts/ci/consolidated_arm64/rust-patch.sh
   native-source-metadata:
     needs: rust-patch
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-inputs'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'native-inputs')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 4
     steps:
@@ -176,6 +111,7 @@ jobs:
           GIT_CONFIG_GLOBAL: /dev/null
         run: bash scripts/ci/consolidated_arm64/native-source-metadata.sh
   close-native-vendor:
+    needs: scope
     if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'vendor-closure'
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 8
@@ -190,7 +126,8 @@ jobs:
         shell: bash
         run: bash scripts/ci/consolidated_arm64/close-native-vendor.sh
   native-rust-configure:
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'rust-toolchain'
+    needs: [scope, vendor-close]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.vendor-close.result == 'success') || (inputs.phase == 'rust-toolchain' && needs.vendor-close.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 360
     steps:
@@ -210,7 +147,7 @@ jobs:
         run: bash scripts/ci/consolidated_arm64/native-rust-configure.sh
   native-rust-build:
     needs: native-rust-configure
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'rust-toolchain'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'rust-toolchain')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 360
     steps:
@@ -230,7 +167,7 @@ jobs:
         run: bash scripts/ci/consolidated_arm64/native-rust-build.sh
   native-rust-install:
     needs: native-rust-build
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'rust-toolchain'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'rust-toolchain')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 360
     steps:
@@ -249,7 +186,8 @@ jobs:
         shell: bash
         run: bash scripts/ci/consolidated_arm64/native-rust-configure.sh
   native-abseil:
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'auxiliary-tools'
+    needs: [scope, native-rust-install]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.native-rust-install.result == 'success') || (inputs.phase == 'auxiliary-tools' && needs.native-rust-install.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 360
     steps:
@@ -269,7 +207,7 @@ jobs:
         run: bash scripts/ci/consolidated_arm64/native-abseil.sh
   native-crubit-build:
     needs: native-abseil
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'auxiliary-tools'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'auxiliary-tools')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 360
     steps:
@@ -289,7 +227,7 @@ jobs:
         run: bash scripts/ci/consolidated_arm64/native-abseil.sh
   native-crubit-install:
     needs: native-crubit-build
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'auxiliary-tools'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'auxiliary-tools')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 360
     steps:
@@ -309,7 +247,7 @@ jobs:
         run: bash scripts/ci/consolidated_arm64/native-crubit-install.sh
   native-bindgen-build:
     needs: native-crubit-install
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'auxiliary-tools'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'auxiliary-tools')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 360
     steps:
@@ -329,7 +267,7 @@ jobs:
         run: bash scripts/ci/consolidated_arm64/native-abseil.sh
   native-bindgen-install:
     needs: native-bindgen-build
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'auxiliary-tools'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'auxiliary-tools')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 360
     steps:
@@ -349,7 +287,7 @@ jobs:
         run: bash scripts/ci/consolidated_arm64/native-bindgen-install.sh
   native-clang-resources:
     needs: native-bindgen-install
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'auxiliary-tools'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'auxiliary-tools')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 10
     steps:
@@ -365,7 +303,7 @@ jobs:
         run: bash scripts/ci/consolidated_arm64/native-clang-resources.sh
   native-clang-format:
     needs: native-clang-resources
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'auxiliary-tools'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'auxiliary-tools')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 40
     steps:
@@ -381,7 +319,7 @@ jobs:
         run: bash scripts/ci/consolidated_arm64/native-clang-format.sh
   native-metagen:
     needs: native-clang-format
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'auxiliary-tools'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'auxiliary-tools')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 15
     steps:
@@ -399,7 +337,8 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: bash scripts/ci/consolidated_arm64/native-metagen.sh
   native-packagers:
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'packaging-prereqs'
+    needs: [scope, native-metagen]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.native-metagen.result == 'success') || (inputs.phase == 'packaging-prereqs' && needs.native-metagen.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 12
     steps:
@@ -413,7 +352,8 @@ jobs:
         shell: bash
         run: bash scripts/ci/consolidated_arm64/native-packagers.sh
   vendor-registry:
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'vendor'
+    needs: [scope, native-llvm-fresh]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.native-llvm-fresh.result == 'success') || (inputs.phase == 'vendor' && needs.native-llvm-fresh.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -443,7 +383,8 @@ jobs:
           retention-days: 7
           compression-level: 0
   vendor-git:
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'vendor'
+    needs: [scope, native-llvm-fresh]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.native-llvm-fresh.result == 'success') || (inputs.phase == 'vendor' && needs.native-llvm-fresh.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -563,7 +504,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   vendor-stdlib:
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'vendor'
+    needs: [scope, native-llvm-fresh]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.native-llvm-fresh.result == 'success') || (inputs.phase == 'vendor' && needs.native-llvm-fresh.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -686,7 +628,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'vendor'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'vendor')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 5
     steps:
@@ -860,7 +802,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'vendor'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'vendor')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 90
     strategy:
@@ -1002,7 +944,7 @@ jobs:
           fi
   vendor-close:
     needs: vendor-place
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'vendor'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'vendor')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 8
     steps:
@@ -1016,7 +958,8 @@ jobs:
         shell: bash
         run: bash scripts/ci/consolidated_arm64/close-native-vendor.sh
   native-linker-prerequisite:
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-llvm'
+    needs: [scope, native-source-metadata]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.native-source-metadata.result == 'success') || (inputs.phase == 'native-llvm' && needs.native-source-metadata.result == 'skipped'))
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 8
     steps:
@@ -1031,7 +974,7 @@ jobs:
         run: bash scripts/ci/consolidated_arm64/native-linker-prerequisite.sh
   native-llvm-fresh:
     needs: native-linker-prerequisite
-    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && inputs.phase == 'native-llvm'
+    if: github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && (inputs.phase == 'all' || inputs.phase == 'native-llvm')
     runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
     timeout-minutes: 360
     steps:
@@ -1047,3 +990,131 @@ jobs:
           GIT_CONFIG_GLOBAL: /dev/null
         shell: bash
         run: bash scripts/ci/consolidated_arm64/native-llvm-fresh.sh
+
+  release-configure:
+    needs: [scope, native-packagers]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.native-packagers.result == 'success') || (inputs.phase == 'configure' && needs.native-packagers.result == 'skipped'))
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Guard and execute native configure
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: 'configure'
+          NORMAL_ALL: ${{ inputs.phase == 'all' }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+          DEPOT_TOOLS_UPDATE: '0'
+        run: bash scripts/ci/consolidated_arm64/release-phase.sh
+
+  release-build:
+    needs: [scope, release-configure]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.release-configure.result == 'success') || (inputs.phase == 'build' && needs.release-configure.result == 'skipped'))
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Guard and execute native build
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: 'build'
+          NORMAL_ALL: ${{ inputs.phase == 'all' }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+          DEPOT_TOOLS_UPDATE: '0'
+        run: bash scripts/ci/consolidated_arm64/release-phase.sh
+
+  release-deb:
+    needs: [scope, release-build]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.release-build.result == 'success') || (inputs.phase == 'deb' && needs.release-build.result == 'skipped'))
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 130
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Guard and execute native deb
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: 'deb'
+          NORMAL_ALL: ${{ inputs.phase == 'all' }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+          DEPOT_TOOLS_UPDATE: '0'
+        run: bash scripts/ci/consolidated_arm64/release-phase.sh
+
+  release-rpm:
+    needs: [scope, release-deb]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.release-deb.result == 'success') || (inputs.phase == 'rpm' && needs.release-deb.result == 'skipped'))
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 130
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Guard and execute native rpm
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: 'rpm'
+          NORMAL_ALL: ${{ inputs.phase == 'all' }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+          DEPOT_TOOLS_UPDATE: '0'
+        run: bash scripts/ci/consolidated_arm64/release-phase.sh
+
+  release-verify:
+    needs: [scope, release-rpm]
+    if: always() && !cancelled() && needs.scope.result == 'success' && github.repository == 'yubi-OS/chromium-provenance' && github.ref == 'refs/heads/main' && ((inputs.phase == 'all' && needs.release-rpm.result == 'success') || (inputs.phase == 'verify' && needs.release-rpm.result == 'skipped'))
+    runs-on: [self-hosted, Linux, ARM64, HIGH-MEM]
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Guard and execute native verify
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          PHASE: 'verify'
+          NORMAL_ALL: ${{ inputs.phase == 'all' }}
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+          DEPOT_TOOLS_UPDATE: '0'
+        run: bash scripts/ci/consolidated_arm64/release-phase.sh
+  all-completed:
+    needs: [rust-beta-cache, aux-libxml2-archive, aux-ncursesw-archive, rust-patch, native-source-metadata, native-rust-configure, native-rust-build, native-rust-install, native-abseil, native-crubit-build, native-crubit-install, native-bindgen-build, native-bindgen-install, native-clang-resources, native-clang-format, native-metagen, native-packagers, vendor-registry, vendor-git, vendor-stdlib, vendor-place-stdlib, vendor-place, vendor-close, native-linker-prerequisite, native-llvm-fresh, scope, release-configure, release-build, release-deb, release-rpm, release-verify]
+    if: always() && inputs.phase == 'all'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: All native stages must succeed, no silent skips
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import os,json
+          results=json.loads(os.environ['RESULTS'])
+          if not results or any(v['result']!='success' for v in results.values()):
+              raise SystemExit("ARM64 normal workflow incomplete")
+          print("All ARM64 stages completed")
+          PY
